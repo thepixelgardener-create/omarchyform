@@ -3,6 +3,23 @@
 Notable changes, newest first. Board file versions are noted where they moved,
 since older boards are migrated on load rather than rejected.
 
+## Unreleased
+
+### Fixed
+
+- A save, or going back to an earlier version, no longer copies more than a
+  board's worth of the file it replaces, and never waits on something that
+  is not a plain file. The board is opened once under its lock, without
+  blocking or following a link, and its revision, its earlier version and its
+  backup are all read from that one opening. A FIFO, socket or folder where
+  the board should be is refused before anything is read or replaced, and
+  opens read-only, as a link does. A file there larger than 32 MB is
+  written over without a copy of it in backups, as it already was not kept
+  among the earlier versions: it is the version on disk the board refused to
+  open as too large, which **Replace the version on disk** chose to replace.
+  Before, a FIFO there held the save and the board's lock indefinitely, and a
+  large file was copied into backups whole.
+
 ## 0.6.0 — 2026-11-22
 
 ### Added

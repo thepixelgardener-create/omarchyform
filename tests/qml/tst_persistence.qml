@@ -16,7 +16,8 @@ ShellRoot {
   BoardPersistence {
     id: writer
     onCompleted: function(path, text) {
-      test.check(path === test.path, "immutable destination: stage " + test.stage + " got " + path + " contents " + text)
+      test.check(path === (test.stage === 9 ? test.dir + "/oversize.json" : test.path),
+                 "immutable destination: stage " + test.stage + " got " + path + " contents " + text)
       test.check(test.read(path) === text, "saved contents")
       if (test.stage === 0) {
         test.stage = 1
@@ -35,6 +36,15 @@ ShellRoot {
         writer.save(test.path + "\0invalid", "must not write")
       } else if (test.stage === 7) {
         test.check(text === "after invalid request", "recovery after rejected header")
+        test.stage = 8
+        // A FIFO at the board destination must fail immediately instead of blocking.
+        writer.save(test.dir + "/fifo.json", "must not hang on fifo")
+      } else if (test.stage === 9) {
+        test.check(test.read(test.dir + "/oversize.json.bak") === "", "a board too large to open is written over without a copy")
+        test.stage = 10
+        writer.save(test.path, "after rejected targets")
+      } else if (test.stage === 10) {
+        test.check(text === "after rejected targets", "recovery after the fifo")
         console.log("PERSISTENCE_TESTS_PASSED")
         Qt.quit()
       } else test.check(false, "unexpected successful write")
@@ -54,6 +64,11 @@ ShellRoot {
         test.check(test.read(test.path) === "retry", "invalid header leaves board intact")
         test.stage = 7
         writer.save(test.path, "after invalid request")
+      } else if (test.stage === 8) {
+        test.check(test.read(test.dir + "/fifo.json.bak") === "", "fifo target creates no backup")
+        test.stage = 9
+        // One larger than a board may be is replaced, and none of it copied.
+        writer.save(test.dir + "/oversize.json", "written over")
       } else test.check(false, message)
     }
   }

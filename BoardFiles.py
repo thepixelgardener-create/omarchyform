@@ -50,7 +50,10 @@ def under(path, root):
 def revision(path):
     if not os.path.isfile(path):
         return ''
-    info = os.stat(path)
+    return revision_of(os.stat(path))
+
+
+def revision_of(info):
     stamp = datetime.datetime.fromtimestamp(info.st_mtime_ns // 1000000000).astimezone()
     time = stamp.strftime('%Y-%m-%d%H:%M:%S') + '.%09d' % (info.st_mtime_ns % 1000000000) + stamp.strftime('%z')
     return f'{info.st_size}|{info.st_ino}|{time}'
@@ -74,6 +77,29 @@ def bounded(source, sink):
         sink.write(block)
         remaining -= len(block)
     refuse(5)
+
+
+def open_plain(path, missing_ok=False):
+    # One open, then everything about the file is asked of that descriptor.
+    # Not blocking and not following a link, so a FIFO cannot hold the caller
+    # at open(); a link, a socket, a FIFO, a folder or a device is refused (3)
+    # before a byte of it is read. A missing file is (None, None) if allowed.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        if missing_ok:
+            return None, None
+        refuse()
+    except OSError as error:
+        # ELOOP is a link at the end of the path, ENXIO a socket.
+        if error.errno in (errno.ELOOP, errno.ENXIO):
+            refuse()
+        raise
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        refuse()
+    return os.fdopen(fd, 'rb'), info
 
 
 def read_bounded(path):
@@ -156,18 +182,32 @@ def versions_in(folder):
             if not os.path.islink(os.path.join(folder, name)) and os.path.isfile(os.path.join(folder, name))]
 
 
-def same_bytes(one, other):
-    import filecmp
+def same_bytes(original, info, other):
+    # Whether the open board is byte for byte the version kept last.
     try:
-        return os.stat(one).st_size == os.stat(other).st_size and filecmp.cmp(one, other, shallow=False)
-    except OSError:
+        kept, kept_info = open_plain(other)
+    except (OSError, SystemExit):
+        return False
+    with kept:
+        if kept_info.st_size != info.st_size:
+            return False
+        original.seek(0)
+        remaining = MAX_BOARD_BYTES + 1
+        while remaining:
+            block = original.read(min(65536, remaining))
+            if not block:
+                return not kept.read(1)
+            if kept.read(len(block)) != block:
+                return False
+            remaining -= len(block)
         return False
 
 
-def keep_version(board, folder, root, always, fresh=False):
-    # Called with the board's lock held, before the board is replaced. A
-    # version that cannot be kept never stops the save it rides on: whatever
-    # goes wrong here, the board is still written.
+def keep_version(original, info, folder, root, always, fresh=False):
+    # Called by replace_board, with the board's lock held and the board it is
+    # about to replace open (None when nothing is there). A version that
+    # cannot be kept never stops the save it rides on: whatever goes wrong
+    # here, the board is still written.
     import shutil
     try:
         if not folder:
@@ -175,7 +215,7 @@ def keep_version(board, folder, root, always, fresh=False):
         under(folder, root)
         if os.path.islink(folder):
             return
-        if not os.path.isfile(board) or os.path.islink(board):
+        if original is None:
             # Nothing is being replaced. When the writer expected nothing to
             # be there (`fresh`), the board is new, and versions already under
             # its name were another board's, since moved or deleted by hand,
@@ -186,7 +226,7 @@ def keep_version(board, folder, root, always, fresh=False):
             if fresh and os.path.isdir(folder):
                 shutil.rmtree(folder)
             return
-        if os.stat(board).st_size > MAX_BOARD_BYTES:
+        if info.st_size > MAX_BOARD_BYTES:
             return
         names = versions_in(folder)
         utc = datetime.timezone.utc
@@ -195,14 +235,15 @@ def keep_version(board, folder, root, always, fresh=False):
             newest = datetime.datetime.strptime(names[-1][:15], VERSION_STAMP).replace(tzinfo=utc)
             if not always and 0 <= (now - newest).total_seconds() < VERSION_GAP_SECONDS:
                 return
-            if same_bytes(board, os.path.join(folder, names[-1])):
+            if same_bytes(original, info, os.path.join(folder, names[-1])):
                 return
             # Names sort by time. A clock put back must not file a newer
             # version behind an older one.
             now = max(now, newest + datetime.timedelta(seconds=1))
         os.makedirs(folder, mode=0o700, exist_ok=True)
         with temporary(folder) as staged:
-            with open(board, 'rb') as original, open(staged, 'wb') as copy:
+            original.seek(0)
+            with open(staged, 'wb') as copy:
                 bounded(original, copy)
             os.replace(staged, os.path.join(folder, now.strftime(VERSION_STAMP) + '.json'))
         names = versions_in(folder)
@@ -213,14 +254,46 @@ def keep_version(board, folder, root, always, fresh=False):
         pass
 
 
-def keep_backup(board, backup):
-    import shutil
+def keep_backup(original, info, backup):
+    # The board about to be replaced, copied aside from the descriptor
+    # replace_board opened, and never more than a board's worth of it. One
+    # larger than a board may be is not copied, as it is not kept as a
+    # version, nor one that grows past that while it is read: the save goes
+    # ahead and the backup stays the one before. That is the board refused
+    # to open as too large, which the user chose to write over.
     parents(backup)
-    if os.path.exists(board):
-        with temporary(os.path.dirname(backup) or '.') as aside:
-            with open(board, "rb") as original, open(aside, "wb") as saved:
-                shutil.copyfileobj(original, saved)
-            os.replace(aside, backup)
+    if original is None or info.st_size > MAX_BOARD_BYTES:
+        return
+    with temporary(os.path.dirname(backup) or '.') as aside:
+        original.seek(0)
+        with open(aside, 'wb') as saved:
+            try:
+                bounded(original, saved)
+            except SystemExit:
+                return
+        os.replace(aside, backup)
+
+
+def replace_board(staged, board, backup, lock, expected, versions, versions_root, always, fresh):
+    # Under the lock, the board is opened once, and its revision, the version
+    # kept of it and its backup all come from that descriptor: something put
+    # in its place meanwhile is never read. A FIFO, socket, folder, device or
+    # link there is refused (3) before anything is read or replaced, so
+    # nothing waits on it while the lock is held.
+    with locked(lock):
+        original, info = open_plain(board, missing_ok=True)
+        try:
+            current = revision_of(info) if original is not None else ''
+            if expected != '-' and expected != current:
+                sys.stdout.write(current)
+                refuse(7)
+            keep_backup(original, info, backup)
+            keep_version(original, info, versions, versions_root, always, fresh)
+        finally:
+            if original is not None:
+                original.close()
+        os.replace(staged, board)
+        sys.stdout.write(revision(board))
 
 
 def follow_versions(old, new, root):
@@ -308,28 +381,38 @@ def run(op, args, source):
     elif op == 'filesize':
         sys.stdout.write(str(os.stat(args[0]).st_size if os.path.isfile(args[0]) else 0))
     elif op == 'check':
+        # Opening asks what saving does (replace_board): something there that
+        # is not a plain file is refused, as a link is, so it cannot open as a
+        # board nothing typed into can reach.
         path = confined(*args)
-        fits(path)
-        sys.stdout.write(revision(path))
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISREG(info.st_mode):
+            refuse()
+        if info.st_size > MAX_BOARD_BYTES:
+            refuse(5)
+        sys.stdout.write(revision_of(info))
     elif op == 'snapshot':
         import shutil
         board, lock, root = args
         under(board, root)
         with locked(lock):
-            if not os.path.isfile(board) or os.path.islink(board):
-                refuse()
-            fits(board)
-            before = revision(board)
-            with temporary(os.path.dirname(lock), '.omarchyform-snapshot-') as staged:
-                with open(board, 'rb') as original, open(staged, 'wb') as copy:
-                    bounded(original, copy)
-                if before != revision(board):
-                    refuse(7)
-                sys.stdout.buffer.write((before + '\n').encode())
-                with open(staged, 'rb') as stream:
-                    shutil.copyfileobj(stream, sys.stdout.buffer)
+            original, info = open_plain(board)
+            with original:
+                if info.st_size > MAX_BOARD_BYTES:
+                    refuse(5)
+                before = revision_of(info)
+                with temporary(os.path.dirname(lock), '.omarchyform-snapshot-') as staged:
+                    with open(staged, 'wb') as copy:
+                        bounded(original, copy)
+                    if before != revision(board):
+                        refuse(7)
+                    sys.stdout.buffer.write((before + '\n').encode())
+                    with open(staged, 'rb') as stream:
+                        shutil.copyfileobj(stream, sys.stdout.buffer)
     elif op == 'commit':
-        import shutil
         board, backup, lock, expected = args[:4]
         root, backup_root, versions, versions_root, version_mode = (args[4:] + [''] * 5)[:5]
         under(board, root)
@@ -348,15 +431,8 @@ def run(op, args, source):
                     stream.write(block)
                     remaining -= len(block)
             fits(staged)
-            with locked(lock):
-                current = revision(board)
-                if expected != '-' and expected != current:
-                    sys.stdout.write(current)
-                    refuse(7)
-                keep_version(board, versions, versions_root, version_mode == 'always', expected == '')
-                keep_backup(board, backup)
-                os.replace(staged, board)
-                sys.stdout.write(revision(board))
+            replace_board(staged, board, backup, lock, expected, versions, versions_root,
+                          version_mode == 'always', expected == '')
     elif op == 'versions':
         # A board's earlier versions, newest first: each one's name and size.
         folder, root = args
@@ -384,17 +460,13 @@ def run(op, args, source):
         with temporary(os.path.dirname(board) or '.') as staged:
             # Copied first: keeping the board as it is can push the oldest
             # version out, and that may be the one being gone back to.
-            with open(chosen, 'rb') as original, open(staged, 'wb') as copy:
-                bounded(original, copy)
-            with locked(lock):
-                current = revision(board)
-                if expected != '-' and expected != current:
-                    sys.stdout.write(current)
-                    refuse(7)
-                keep_version(board, versions, versions_root, True)
-                keep_backup(board, backup)
-                os.replace(staged, board)
-                sys.stdout.write(revision(board))
+            kept, kept_info = open_plain(chosen)
+            with kept:
+                if kept_info.st_size > MAX_BOARD_BYTES:
+                    refuse(5)
+                with open(staged, 'wb') as copy:
+                    bounded(kept, copy)
+            replace_board(staged, board, backup, lock, expected, versions, versions_root, True, False)
     elif op == 'mkdir':
         os.mkdir(confined(*args), mode=0o700)
     elif op == 'move':
@@ -465,11 +537,14 @@ def run(op, args, source):
         import shutil
         staged, destination, root = args
         resolved, private = os.path.realpath(destination), os.path.realpath(root)
-        if not os.path.isfile(staged) or os.path.islink(destination) or resolved == private or resolved.startswith(private + '/'):
+        if os.path.islink(destination) or resolved == private or resolved.startswith(private + '/'):
             refuse()
-        with temporary(os.path.dirname(destination) or '.', '.omarchyform-export-') as tmp:
-            shutil.copyfile(staged, tmp)
-            os.replace(tmp, destination)
+        original, _ = open_plain(staged)
+        with original:
+            with temporary(os.path.dirname(destination) or '.', '.omarchyform-export-') as tmp:
+                with open(tmp, 'wb') as copy:
+                    shutil.copyfileobj(original, copy)
+                os.replace(tmp, destination)
         os.unlink(staged)
     else:
         refuse(2)

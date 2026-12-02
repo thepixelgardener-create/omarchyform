@@ -5,7 +5,9 @@ Which saves are kept, how many, what going back does to the board and to
 what was there, and that none of it can stop a save. Time is in the names,
 so a version is aged here by renaming it rather than by waiting.
 """
+import fcntl
 import os
+import socket
 import stat
 import subprocess
 import sys
@@ -189,5 +191,81 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-versions-') as directory:
     assert (boards / 'bare3.json').exists() and (elsewhere / 'keep').exists() and not (root / 'stolen').exists()
     assert run('purge', [boards, 'bare3.json', elsewhere, versions]).returncode == 0
     assert (elsewhere / 'keep').exists(), 'nothing outside the versions folder is destroyed'
+
+    # Restore rejects non-regular and oversized existing boards under the lock,
+    # as well as non-regular or oversized version entries, without blocking.
+    def assert_lock_free(lock_path):
+        with lock_path.open('a+b') as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+    guard_versions = versions / 'v1' / 'guard.json'
+    guard_versions.mkdir(parents=True, mode=0o700)
+    (guard_versions / '20200101-000000.json').write_bytes(b'good-version')
+    os.mkfifo(guard_versions / '20200102-000000.json')
+    oversized_ver = guard_versions / '20200103-000000.json'
+    oversized_ver.write_bytes(b'')
+    os.truncate(oversized_ver, 33554433)
+    guard_board = boards / 'guard.json'
+    guard_backup = backups / 'guard.bak'
+    guard_lock = root / 'guard.lock'
+    guard_board.write_bytes(b'current')
+    guard_backup.write_bytes(b'prev-bak')
+
+    listed_guard = run('versions', [guard_versions, versions])
+    assert listed_guard.returncode == 0
+    listed_names = [line.split('\t')[0] for line in listed_guard.stdout.decode().splitlines()]
+    assert '20200102-000000.json' not in listed_names, 'FIFO inside versions is not listed'
+
+    # Restoring a FIFO version or oversized version refuses without touching board/backup.
+    assert run('restore', [guard_board, guard_versions, '20200102-000000.json', guard_backup, guard_lock, '-', boards, backups, versions]).returncode == 8
+    assert run('restore', [guard_board, guard_versions, '20200103-000000.json', guard_backup, guard_lock, '-', boards, backups, versions]).returncode == 5
+    assert guard_board.read_bytes() == b'current' and guard_backup.read_bytes() == b'prev-bak'
+
+    # Committing over a regular board when a FIFO sits in versions still succeeds.
+    assert run('commit', [guard_board, guard_backup, guard_lock, '-', boards, backups, guard_versions, versions, 'always'], b'updated').returncode == 0
+    assert guard_board.read_bytes() == b'updated'
+
+    # Going back over a board larger than a board may be puts the version in
+    # place without copying the large one aside, as a backup or a version.
+    os.truncate(guard_board, 33554433)
+    guard_backup.write_bytes(b'keep-bak')
+    kept_before = sorted(os.listdir(guard_versions))
+    res_heavy = run('restore', [guard_board, guard_versions, '20200101-000000.json', guard_backup, guard_lock, '-', boards, backups, versions])
+    assert res_heavy.returncode == 0, res_heavy.stderr
+    assert guard_board.read_bytes() == b'good-version' and guard_backup.read_bytes() == b'keep-bak'
+    assert sorted(os.listdir(guard_versions)) == kept_before, 'no version is kept of it'
+    assert not list(boards.glob('.omarchyform-*')) and not list(backups.glob('.omarchyform-*'))
+    assert_lock_free(guard_lock)
+
+    # Restoring over a FIFO, directory, or socket refuses with 3 immediately.
+    guard_board.unlink()
+    os.mkfifo(guard_board)
+    res_fifo = run('restore', [guard_board, guard_versions, '20200101-000000.json', guard_backup, guard_lock, '-', boards, backups, versions])
+    assert res_fifo.returncode == 3, res_fifo.stderr
+    assert stat.S_ISFIFO(os.lstat(guard_board).st_mode) and guard_backup.read_bytes() == b'keep-bak'
+    assert_lock_free(guard_lock)
+
+    guard_board.unlink()
+    guard_board.mkdir(mode=0o700)
+    assert run('restore', [guard_board, guard_versions, '20200101-000000.json', guard_backup, guard_lock, '-', boards, backups, versions]).returncode == 3
+    assert guard_board.is_dir() and guard_backup.read_bytes() == b'keep-bak'
+    assert_lock_free(guard_lock)
+
+    guard_board.rmdir()
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        # Bind by relative name so long TMPDIR paths stay under UNIX_PATH_MAX.
+        previous_cwd = os.getcwd()
+        os.chdir(boards)
+        try:
+            sock.bind(guard_board.name)
+        finally:
+            os.chdir(previous_cwd)
+        assert run('restore', [guard_board, guard_versions, '20200101-000000.json', guard_backup, guard_lock, '-', boards, backups, versions]).returncode == 3
+        assert stat.S_ISSOCK(os.lstat(guard_board).st_mode) and guard_backup.read_bytes() == b'keep-bak'
+        assert_lock_free(guard_lock)
+    finally:
+        sock.close()
 
 print('ok — earlier versions: which saves are kept, how many, going back, and following a board that moves')

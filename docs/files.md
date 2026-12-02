@@ -129,7 +129,7 @@ red, and
 |-|-|
 | Keep the version from disk | what is on screen is lost |
 | Save my changes as a copy | both versions survive, the copy under a name of its own |
-| Replace the version on disk | the one it replaces goes to backups |
+| Replace the version on disk | the one it replaces goes to backups, unless it is larger than 32 MB |
 
 Nothing else resolves it. Leaving the board, closing it, renaming it and the
 autosave timer all leave both versions where they are, and switching boards
