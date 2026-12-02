@@ -236,6 +236,53 @@ Submitting, or asking for an update to be verified:
   history found the id ceiling. The reply names the commit, what changed and
   the test that shows it.
 
+## Marketplace review of 0.6.0 — 2026-12-02
+
+The verification review of `6d95f49`
+([omacom/omarchy-plugin-marketplace#15607](https://github.com/omacom/omarchy-plugin-marketplace/issues/15607#issuecomment-7340161018))
+found that `keep_backup`, which a save and going back to an earlier version
+call while holding the board's lock, copied the existing board to its end with
+`shutil.copyfileobj`: no size cap and no check that it was a plain file. A
+board replaced from outside by a large file was copied into backups whole,
+and a FIFO there held the helper, and the lock, until something wrote to it.
+
+The class was wider than the function. `keep_version` and `snapshot` also
+asked about the board by path and then opened it, so something put in its
+place in between was read; and `check` let a non-plain file open as a board
+no save could reach. Now:
+
+- `replace_board`, shared by `commit` and `restore`, opens the board once
+  under the lock with `O_NONBLOCK | O_NOFOLLOW` (`open_plain`) and asks
+  everything of that descriptor: its revision, the version kept of it and its
+  backup. Anything that is not a plain file is refused (3) before a byte is
+  read or anything is replaced.
+- The backup is the bounded copy versions and snapshots use. A board larger
+  than a board may be is not copied, as it was already not kept as a version,
+  and neither is one that grows past that while it is read; the save goes
+  ahead and the backup stays the one before. That is the case the session
+  offers as "Replace the version on disk" after saying the disk version is too
+  large; refusing it would break that choice and report the wrong size error.
+- `snapshot`, `restore`'s version read and `export`'s staged read all use
+  `open_plain`, and `check` uses one `os.lstat` to refuse non-plain files (3)
+  so they open read-only as a link does.
+
+Not in the class: moving a board across filesystems copies without the lock,
+`shutil` refuses a FIFO there, and the source is the user's own board; a
+picture is read with `head -c` past a `[[ -f ]]` check.
+
+Fixtures. `tests/private-files.py` commits onto a FIFO (expecting `-`,
+nothing, and a stale revision), a folder, a socket and a link, and checks the
+lock is free and the backup and versions untouched; writes over a board one
+byte past the cap with its backup unchanged, backs up one at the cap whole,
+and copies a stream that grows past the cap mid-copy, leaving the backup as
+it was. `tests/versions-files.py` goes back over a FIFO, a folder, a socket
+and an oversized board. `tst_persistence.qml` saves onto a FIFO and an
+oversized board from QML. On `6d95f49` the FIFO cases hang past the runner's
+timeout, the folder and socket ones exit 1 rather than 3, and the oversized
+ones copy the whole file into backups; the link and at-cap cases pass there
+too. `tst_timeout.qml` made its slow save from a FIFO backup, the very wait
+this removes, and now holds the lock for a quarter of a second instead.
+
 ## Manual release checklist
 
 - [ ] Trace every changed process call through to the final executable. List

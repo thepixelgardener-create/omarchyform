@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Exercise the native private transport and its process metadata on Linux."""
-import fcntl
 import errno
+import fcntl
 import importlib.util
+import io
 import os
+import socket
 import stat
 from pathlib import Path
 import subprocess
@@ -142,4 +144,124 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     finally:
         helper.os.lstat = native_lstat
     assert exit_code([held]) == 0
+
+    # Non-regular targets and oversized existing boards must be rejected under
+    # the board lock without blocking or copying past MAX_BOARD_BYTES.
+    def assert_lock_free(lock_path):
+        with lock_path.open('a+b') as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+    fifo_board = boards / 'pipe.json'
+    fifo_backup = backups / 'pipe.bak'
+    fifo_lock = root / 'pipe.lock'
+    fifo_versions = root / 'versions' / 'pipe.json'
+    fifo_versions.mkdir(parents=True, mode=0o700)
+    (fifo_versions / '20200101-000000.json').write_bytes(b'kept')
+    os.mkfifo(fifo_board)
+    fifo_backup.write_bytes(b'previous-backup')
+    for expected in ('-', '', '1|1|2026-01-0100:00:00.000000000+0000'):
+        res = run('commit', [fifo_board, fifo_backup, fifo_lock, expected, boards, backups, fifo_versions, root / 'versions', 'always'], b'new')
+        assert res.returncode == 3, (expected, res.returncode, res.stderr)
+        assert stat.S_ISFIFO(os.lstat(fifo_board).st_mode), 'FIFO board untouched'
+        assert fifo_backup.read_bytes() == b'previous-backup', 'existing backup untouched'
+        assert (fifo_versions / '20200101-000000.json').read_bytes() == b'kept', 'versions untouched even when fresh'
+        assert_lock_free(fifo_lock)
+    assert run('check', [boards, 'pipe.json']).returncode == 3
+    assert run('snapshot', [fifo_board, fifo_lock, boards]).returncode == 3
+    assert run('export', [fifo_board, root / 'out.json', boards]).returncode == 3
+    assert not (root / 'out.json').exists()
+
+    dir_board = boards / 'dir.json'
+    dir_backup = backups / 'dir.bak'
+    dir_board.mkdir(mode=0o700)
+    assert run('commit', [dir_board, dir_backup, fifo_lock, '-', boards, backups], b'new').returncode == 3
+    assert dir_board.is_dir() and not dir_backup.exists()
+    assert run('check', [boards, 'dir.json']).returncode == 3
+    assert_lock_free(fifo_lock)
+
+    sock_board = boards / 'sock.json'
+    sock_backup = backups / 'sock.bak'
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        # Bind by relative name so long TMPDIR paths stay under UNIX_PATH_MAX.
+        previous_cwd = os.getcwd()
+        os.chdir(boards)
+        try:
+            sock.bind(sock_board.name)
+        finally:
+            os.chdir(previous_cwd)
+        assert run('commit', [sock_board, sock_backup, fifo_lock, '-', boards, backups], b'new').returncode == 3
+        assert stat.S_ISSOCK(os.lstat(sock_board).st_mode) and not sock_backup.exists()
+        assert run('check', [boards, 'sock.json']).returncode == 3
+        assert run('snapshot', [sock_board, fifo_lock, boards]).returncode == 3
+        assert_lock_free(fifo_lock)
+    finally:
+        sock.close()
+
+    link_board = boards / 'link.json'
+    link_backup = backups / 'link.bak'
+    link_board.symlink_to(board)
+    assert run('commit', [link_board, link_backup, fifo_lock, '-', boards, backups], b'new').returncode == 3
+    assert link_board.is_symlink() and not link_backup.exists()
+    assert run('export', [link_board, root / 'out.json', boards]).returncode == 3
+    assert not (root / 'out.json').exists()
+
+    # A backup failure (directory at the backup path) must leave versions untouched.
+    blocked_board = boards / 'blocked-ver.json'
+    blocked_backup = backups / 'blocked-ver.bak'
+    blocked_versions = root / 'versions' / 'blocked-ver.json'
+    blocked_board.write_bytes(b'original')
+    blocked_backup.mkdir(mode=0o700)
+    assert run('commit', [blocked_board, blocked_backup, fifo_lock, '-', boards, backups, blocked_versions, root / 'versions', 'always'], b'new').returncode != 0
+    assert blocked_board.read_bytes() == b'original' and not blocked_versions.exists()
+    assert_lock_free(fifo_lock)
+
+    # A board that grows past the cap while it is copied aside is not kept:
+    # the backup stays the one before, and nothing is left behind.
+    class GrowingStream(io.RawIOBase):
+        def __init__(self, total):
+            self.left = total
+        def seek(self, offset, whence=0):
+            return 0
+        def read(self, size=-1):
+            if self.left <= 0:
+                return b''
+            take = self.left if size < 0 else min(size, self.left)
+            self.left -= take
+            return b'a' * take
+
+    growing_backup = backups / 'growing.bak'
+    growing_backup.write_bytes(b'intact')
+    small = os.stat(board)
+    helper.keep_backup(GrowingStream(helper.MAX_BOARD_BYTES + 1), small, str(growing_backup))
+    assert growing_backup.read_bytes() == b'intact'
+    assert not list(backups.glob('.omarchyform-*')), 'failed bounded backup leaves no temporary file'
+
+    # An existing board larger than a board may be: a stale commit still
+    # reports 7, and writing over it, which the user is offered when it opens
+    # as too large, replaces it without copying any of it aside.
+    heavy_board = boards / 'heavy.json'
+    heavy_backup = backups / 'heavy.bak'
+    heavy_lock = root / 'heavy.lock'
+    heavy_board.write_bytes(b'')
+    os.truncate(heavy_board, helper.MAX_BOARD_BYTES + 1)
+    heavy_backup.write_bytes(b'old-backup')
+    stale_heavy = run('commit', [heavy_board, heavy_backup, heavy_lock, '0|0|stale', boards, backups], b'small')
+    assert stale_heavy.returncode == 7 and stale_heavy.stdout.startswith(f'{helper.MAX_BOARD_BYTES + 1}|'.encode())
+    forced_heavy = run('commit', [heavy_board, heavy_backup, heavy_lock, '-', boards, backups], b'small')
+    assert forced_heavy.returncode == 0, forced_heavy.stderr
+    assert heavy_board.read_bytes() == b'small'
+    assert heavy_backup.read_bytes() == b'old-backup', 'the backup stays the one before'
+    assert not list(boards.glob('.omarchyform-*')) and not list(backups.glob('.omarchyform-*'))
+    assert_lock_free(heavy_lock)
+
+    # Exactly MAX_BOARD_BYTES still backs up and commits cleanly.
+    heavy_board.write_bytes(b'')
+    os.truncate(heavy_board, helper.MAX_BOARD_BYTES)
+    at_limit = run('commit', [heavy_board, heavy_backup, heavy_lock, '-', boards, backups], b'replaced')
+    assert at_limit.returncode == 0, at_limit.stderr
+    assert heavy_board.read_bytes() == b'replaced'
+    assert heavy_backup.stat().st_size == helper.MAX_BOARD_BYTES
+
 print('ok — private filesystem transport: titles absent from argv/environment, no children, commit/backup/conflict/collision semantics')

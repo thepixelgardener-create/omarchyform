@@ -181,9 +181,14 @@ case "$(head -n 1 "$OMARCHYFORM_TEST_DIR/$step")" in
 esac
 `, {mode: 0o755})
     }
+    if (scenario === 'persistence') {
+      const fifo = spawnSync('mkfifo', [path.join(dir, 'fifo.json')])
+      if (fifo.status !== 0) throw new Error('could not create fifo persistence fixture')
+      fs.writeFileSync(path.join(dir, 'oversize.json'), '')
+      fs.truncateSync(path.join(dir, 'oversize.json'), 33554433)
+    }
     if (scenario === 'timeout') {
-      const fifo = spawnSync('mkfifo', [path.join(dir, 'slow.json')])
-      if (fifo.status !== 0) throw new Error('could not create delayed-backup fixture')
+      fs.writeFileSync(path.join(dir, 'slow.json'), 'previous')
     }
     for (const file of ['LineField.qml', 'BoardPersistence.qml', 'BoardSession.qml', 'BoardExchange.qml', 'BoardStore.js', 'BoardFiles.sh', 'BoardFiles.py', 'BoardFileProcess.qml',
                         'BoardDocument.qml'])
