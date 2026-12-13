@@ -579,8 +579,10 @@ try {
       fs.writeFileSync(theirs,'not mine'); fs.chmodSync(theirs,0o644); fs.chownSync(theirs,65534,65534)
       fs.chmodSync(path.join(data,'images'),0o755)
       const mixed=privately(...folders)
-      assert.equal(mixed.status,3)
-      assert.match(mixed.stderr,/holds something not this user's/)
+      // The folders are private. Exit 4 asks the shell to warn about a
+      // foreign entry. Exit 3 would block opening the whole library.
+      assert.equal(mixed.status,4)
+      assert.equal(mixed.stderr,'', 'the helper leaves the warning to the shell')
       assert.equal(fs.statSync(theirs).mode&0o777,0o644,'another account\'s file is left as it is')
       assert.equal(fs.statSync(path.join(data,'images')).mode&0o777,0o700,'and the rest is still made private')
       fs.unlinkSync(theirs)

@@ -39,13 +39,20 @@ done
 # The three files are three formats, so the key is a line in each rather than
 # the whole of one.
 managed() { grep -q 'X-Omarchyform-Managed=true' -- "$1"; }
-entry_version() { sed -n 's/.*X-Omarchyform-Entry-Version=//p' -- "$1" | head -1; }
+entry_version() { sed -n 's/.*X-Omarchyform-Entry-Version=\([^[:space:]]*\).*/\1/p' -- "$1" | head -1; }
 
-# A file we wrote, edited since by hand. Distinguished from one we wrote for an
-# older version of this plugin, which is an upgrade rather than a conflict:
-# that one differs too, but its declared version is behind ours.
+# A file we wrote, edited since by hand — or carrying a missing, malformed,
+# overflowing, or newer version marker. Only a canonical positive version
+# strictly behind the shipped one is upgraded automatically; everything else
+# requires --force.
 locally_modified() {
-  [[ $(entry_version "$2") == "$(entry_version "$1")" ]] && ! cmp -s -- "$1" "$2"
+  local shipped installed
+  shipped=$(entry_version "$1")
+  installed=$(entry_version "$2")
+  [[ $shipped =~ ^[1-9][0-9]{0,8}$ && $installed =~ ^[1-9][0-9]{0,8}$ ]] || return 0
+  if (( installed < shipped )); then return 1; fi
+  if (( installed > shipped )); then return 0; fi
+  ! cmp -s -- "$1" "$2"
 }
 
 # Say what is in the way, without touching anything. Prints nothing and

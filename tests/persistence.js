@@ -98,6 +98,10 @@ for (const scenario of ['processfailure', 'persistence', 'session', 'timeout', '
       fs.writeFileSync(path.join(dir, 'overlong.omarchyform.json'), board(
         [{ id: 1, kind: 'note', x: 0, y: 0, w: 220, h: 160, text: 'x'.repeat(1048577) }], undefined))
 
+      const { fixtures } = require('./hostile-fixtures')
+      for (const name of ['malformed-label', 'one-past-label-length', 'one-past-label-bytes', 'max-links-labeled'])
+        fs.writeFileSync(path.join(dir, name + '.omarchyform.json'), fixtures.find(f => f.name === name).text())
+
       // Somewhere an export cannot be published, with something already there.
       fs.mkdirSync(path.join(dir, 'locked'))
       fs.writeFileSync(path.join(dir, 'locked/there.omarchyform.json'), 'not mine to replace')
@@ -115,10 +119,11 @@ for (const scenario of ['processfailure', 'persistence', 'session', 'timeout', '
         + ',\n  "history": ' + h + (after || '') + '\n}\n'
       fs.writeFileSync(path.join(dir, 'known.json'), old(history))
       fs.writeFileSync(path.join(dir, 'broken.json'), old('{"v":1,"records":['))
-      fs.writeFileSync(path.join(dir, 'future.json'), old(history, ',\n  "version": 9'))
+      const future = require('../bin/store').loadStore().FORMAT_VERSION + 1
+      fs.writeFileSync(path.join(dir, 'future.json'), old(history, ',\n  "version": ' + future))
       const unversioned = Object.assign({}, board)
       delete unversioned.version
-      fs.writeFileSync(path.join(dir, 'sameline.json'), old(history, ', "version": 9', unversioned))
+      fs.writeFileSync(path.join(dir, 'sameline.json'), old(history, ', "version": ' + future, unversioned))
     }
     if (scenario === 'language') {
       // Catalogs of its own rather than the real ones, so what it reads back
@@ -181,11 +186,16 @@ case "$(head -n 1 "$OMARCHYFORM_TEST_DIR/$step")" in
 esac
 `, {mode: 0o755})
     }
-    if (scenario === 'timeout') {
-      const fifo = spawnSync('mkfifo', [path.join(dir, 'slow.json')])
-      if (fifo.status !== 0) throw new Error('could not create delayed-backup fixture')
+    if (scenario === 'persistence') {
+      const fifo = spawnSync('mkfifo', [path.join(dir, 'fifo.json')])
+      if (fifo.status !== 0) throw new Error('could not create fifo persistence fixture')
+      fs.writeFileSync(path.join(dir, 'oversize.json'), '')
+      fs.truncateSync(path.join(dir, 'oversize.json'), 33554433)
     }
-    for (const file of ['LineField.qml', 'BoardPersistence.qml', 'BoardSession.qml', 'BoardExchange.qml', 'BoardStore.js', 'BoardFiles.sh', 'BoardFiles.py', 'BoardFileProcess.qml',
+    if (scenario === 'timeout') {
+      fs.writeFileSync(path.join(dir, 'slow.json'), 'previous')
+    }
+    for (const file of ['LineField.qml', 'BoardPersistence.qml', 'BoardSession.qml', 'BoardExchange.qml', 'BoardStore.js', 'BoardFiles.sh', 'BoardFiles.py', 'BoardFileProcess.qml', 'BoardProcess.qml',
                         'BoardDocument.qml'])
       fs.copyFileSync(path.join(__dirname, '..', file), path.join(dir, file))
     // The scenarios import the repository from two folders up; here it is the

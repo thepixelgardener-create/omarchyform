@@ -75,13 +75,15 @@ make to a board they care about is one they can take back.
 ```json
 {
   "kind": "omarchyform.board",
-  "version": 5,
+  "version": 9,
   "nextId": 3,
   "items": [
-    { "id": 1, "kind": "note", "x": 0, "y": 0, "w": 220, "h": 160,
-      "tint": "foreground", "text": "First", "pinned": false, "src": "" }
+    { "id": 1, "kind": "diamond", "x": 0, "y": 0, "w": 220, "h": 160,
+      "tint": "foreground", "text": "Ready?", "pinned": false, "src": "" },
+    { "id": 2, "kind": "rect", "x": 400, "y": 0, "w": 220, "h": 160,
+      "tint": "accent", "text": "Ship", "pinned": false, "src": "" }
   ],
-  "links": [ { "from": 1, "to": 2 } ]
+  "links": [ { "from": 1, "to": 2, "label": "yes" } ]
 }
 ```
 
@@ -110,7 +112,7 @@ a cluster sits on, or a label for a region. Pin the shape *after* the items
 that go on top of it exist, and give it a `muted` tint.
 
 **`texture`** is optional on notes and shapes: `plain` (default), `ruled`,
-`grid`, `dots`, or `hatch`. Textured boards use format 7; boards containing standalone lines use format 8; other boards use format 5.
+`grid`, `dots`, or `hatch`.
 Images stay plain. Unknown texture values load as plain. `setTexture` sets one.
 
 **Links.** Directed, drawn as an arrow from `from` to `to`. **Only one runs
@@ -125,8 +127,18 @@ Note that the command line and the keyboard differ here, deliberately:
 | one already, same way | leaves it, answers `already` | **removes it** |
 | one already, other way | turns it round | turns it round |
 
-So `link` is safe to repeat and `x` is a toggle. Use `unlink` to remove one
-from here; it takes the pair in either order.
+So `link` is safe to repeat and `x` is a toggle. Reversing keeps the label.
+Use `unlink` to remove a connector and its label in either direction.
+
+**`setLinkLabel(from, to, text)`** changes an existing connector. The ids
+can be in either order and the direction stays the same. The text must be a
+string. Tabs and line breaks turn into spaces and outer whitespace is trimmed.
+An empty result clears the label. Use this on connectors made with `link`
+or the board's `x` key. A standalone arrow is a separate item.
+
+The CLI writes **format 9** while any connector has a label. Omarchyform 0.6
+opens it read-only. Clearing the last label restores format 8 for boards with
+standalone lines or arrows, 7 for boards with textures, or 5 otherwise.
 
 **`nextId`** is the next id to hand out. `apply` maintains it; do not set it.
 `add` answers with the id it gave. Ids run up to 2,147,483,646; on a board
@@ -153,6 +165,21 @@ a file read-only and empty, leaves it as it is, and refuses to import one.
 counts (`ops` reports `maximumItems` and `maximumConnectors`), and `apply`
 refuses to write a file past 32 MB. `validate` lists each under `warnings`;
 `setText` and `remove` are how to bring the board back under them.
+
+`ops` also reports two connector label limits.
+
+| Key | Limit |
+|---|---|
+| `maximumLinkLabelLength` | 64 UTF-16 code units per string, before trimming |
+| `maximumLinkLabelBytes` | 1,280,000 UTF-8 bytes across all labels on the board |
+
+The reader counts the original strings even on duplicate and dangling links.
+Exceeding either limit also puts the board in read-only mode. `validate`
+warns and exits 0 so you can shorten or clear labels with `setLinkLabel`.
+Use one `apply` to repair several labels. It checks each input length and
+the final board's total, including on `--dry-run`. JSON escaping counts
+toward the separate 32 MiB file limit. A non-string label in format 9
+makes both `validate` and `apply` return a JSON error and exit 1.
 
 A board reported as **newer than this understands** is not broken. A later
 Omarchyform wrote it, and it opens read-only rather than losing what it cannot
@@ -183,9 +210,12 @@ an existing file; `--force` means it.
 `apply` takes a list of operations as JSON, on stdin or in a file:
 
 ```bash
-echo '[{"op":"add","args":["note",0,0,220,160,"The question","accent"]},
-       {"op":"add","args":["note",280,0,220,160,"One answer"]},
-       {"op":"link","args":[1,2]}]' | omarchyform apply ideas.json -
+omarchyform new ideas.json
+echo '[{"op":"add","args":["diamond",0,0,220,160,"Ready?"]},
+       {"op":"add","args":["rect",400,0,220,160,"Ship","accent"]},
+       {"op":"link","args":[1,2]},
+       {"op":"setLinkLabel","args":[1,2,"yes"]}]' | omarchyform apply ideas.json -
+omarchyform inspect ideas.json --full
 ```
 
 The answer names what each operation did, **including the id of anything
@@ -280,6 +310,10 @@ cause to effect, question to answer, step to next step — and keep a board
 consistent about it. If your arrows point in every direction, the reader has to
 work out the rule for each one.
 
+Use short labels for decisions, such as “yes” and “no”. Leave enough space
+between items for the words at each arrow's midpoint. Check the PNG for
+crowded labels. The renderer can hide some when many connectors cross.
+
 ### Shape of the whole
 
 Boards read best as a **left-to-right flow** or a **centre with things around
@@ -321,8 +355,9 @@ it fixes. Two `urgent`, one `accent`, the rest plain.
 ## 5. Changing a board that already exists
 
 `inspect` first — always. It answers with the counts, the bounds, a tally of
-kinds, and every item's id, kind and text. `--full` adds geometry and the
-connectors, which is most of the bytes and rarely what the question was.
+kinds, and every item's id, kind and text. Use `--full` to get geometry
+and `connectors`. Each connector includes `from`, `to` and, when non-empty,
+`label`.
 
 `bounds` is what tells you where there is room. Adding at `maxX + 280` puts new
 items beside what is there instead of on top of it.
@@ -362,8 +397,9 @@ so rather than claiming it looks good.
 `omarchyform render <board> <picture.png>` writes a PNG with no shell and no
 display: the board's bounds and 32 pixels around them, at most 4096 on a side.
 `--colors` is `light` (on white, the default), `dark` or `mono`; `--only`
-takes ids and frames just those items; `--force` writes over a picture that is
-there. The answer has the size of the picture and `picturesLeftOut`, each
+takes ids and frames just those items. Include both endpoint ids to keep
+a connector's label. `--force` writes over a picture that is there.
+The answer has the size of the picture and `picturesLeftOut`, each
 picture on the board that was not drawn and why. It needs Quickshell, which
 an Omarchy machine has; without it the answer says so.
 

@@ -48,6 +48,8 @@ Item {
       pane.library.promptLabel = ""
       pane.library.showing = false
       pane.editIndex = -1
+      pane.editingLink = false
+      pane.selectedLink = null
     }
   }
 
@@ -87,7 +89,12 @@ Item {
     if (step === 9) { scene.enabled = false; left.paletteVisible = true; return "disabled scene with commands" }
     if (step === 10) { ws.layout = "single"; ws.activePane = left; right.finding = true; return "hidden inactive pane with find" }
     if (step === 11) { left.library.showing = true; left.library.searching = true; return "reopened search" }
-    if (step === 12) { return "closed all fields" }
+    if (step === 12) {
+      left.selectedLink = { from: 1, to: 2, label: "yes" }
+      left.beginLinkEdit()
+      return "connector label"
+    }
+    if (step === 13) { return "closed all fields" }
     return ""
   }
 }

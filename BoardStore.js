@@ -714,7 +714,7 @@ function imageIsValid(name) {
 // null: left as it is.
 var SETTING_RANGES = { autosaveMs: [100, 5000], step: [5, 200] }
 function settingValue(key, value) {
-  var range = SETTING_RANGES.hasOwnProperty(key) ? SETTING_RANGES[key] : null
+  var range = Object.prototype.hasOwnProperty.call(SETTING_RANGES, key) ? SETTING_RANGES[key] : null
   if (!range || typeof value !== "number" || value !== value) return null
   return Math.max(range[0], Math.min(range[1], value))
 }
@@ -730,14 +730,14 @@ var PICTURE_REFUSALS = {
   "11": "carries a compressed colour profile"
 }
 function pictureAnswers(text) {
-  var found = {}
+  var found = Object.create(null)
   var lines = String(text).split("\n")
   for (var i = 0; i < lines.length; i++) {
     var parts = lines[i].split("\t")
     if (parts.length !== 3 || !imageIsValid(parts[0])) continue
     var fit = parts[1] === "ok"
     found[parts[0]] = {
-      refused: fit ? "" : PICTURE_REFUSALS.hasOwnProperty(parts[1]) ? PICTURE_REFUSALS[parts[1]] : "could not be checked",
+      refused: fit ? "" : Object.prototype.hasOwnProperty.call(PICTURE_REFUSALS, parts[1]) ? PICTURE_REFUSALS[parts[1]] : "could not be checked",
       revision: fit ? parts[2] : ""
     }
   }
@@ -746,7 +746,7 @@ function pictureAnswers(text) {
 
 // The pictures a board's rows draw, each named once.
 function pictureNames(rows) {
-  var seen = {}, names = []
+  var seen = Object.create(null), names = []
   for (var i = 0; rows && i < rows.length; i++) {
     var row = rows[i]
     if (!row || row.kind !== "image" || !imageIsValid(row.src) || seen[row.src]) continue
@@ -924,18 +924,6 @@ var HINT_GLYPHS = {
   "aim head": String.fromCodePoint(0xF0615)
 }
 
-// Icon, a step larger than the text so it reads beside the key (StyledText's
-// size="+1" is relative, about 1.2 times, so it follows the theme's text
-// size), then the key in the accent. Between hints, three &nbsp; entities:
-// StyledText collapses spaces, no-break and en spaces included, to one; the
-// entity is kept. A dot between icons would be noise.
-function iconHintLine(hints, color) {
-  var out = []
-  for (var i = 0; i < hints.length; i++)
-    out.push('<font size="+1">' + escapeMarkup(HINT_GLYPHS[hints[i][1]] || hints[i][1]) + "</font>\u00a0" +
-             keyMarkup(hints[i][0], color))
-  return out.join("&nbsp;&nbsp;&nbsp;")
-}
 // What a click on a hint in the header does: the command its key runs, by
 // name, so a click and the key cannot come to do different things. "close" is
 // escape, which steps back one thing at a time and closes the board last;
@@ -1149,15 +1137,16 @@ function paletteTint(palette, group, tint) {
 // A write on its way is not on the list: the disk beside the name says it.
 // The line said "saving…" for the moment each write took, and every edit made
 // the keys blink out of the header and back.
-var STATUS_TIERS = ["none", "saveError", "trashIndexError", "conflict", "damaged", "failure",
+var STATUS_TIERS = ["none", "linkEdit", "saveError", "trashIndexError", "conflict", "damaged", "failure",
                     "palette", "arrange", "backgrounds", "editing", "linking", "gluing",
-                    "flash", "switching", "hints"]
+                    "flash", "switching", "link", "hints"]
 
 function statusTier(s) {
   if (!s) return "none"
   // Not on screen: no board, or something covering the line. The find query
   // stands in the same place while it is being typed.
   if (!s.opened || s.helpVisible || s.browserVisible || s.finding) return "none"
+  if (s.editingLink) return "linkEdit"
   if (s.saveError !== "") return "saveError"
   if (s.trashIndexError !== "") return "trashIndexError"
   if (s.diskChanged) return "conflict"
@@ -1173,7 +1162,7 @@ function statusTier(s) {
   if (s.switching) return "switching"
   // The keys are for the pane the keyboard is in. Beside it, a pane that is
   // only being looked at says nothing until it has something to say.
-  return s.active === false ? "none" : "hints"
+  return s.active === false ? "none" : s.selectedLink ? "link" : "hints"
 }
 
 // The mark beside a board's name: a disk when what is on screen is in the
@@ -1291,6 +1280,11 @@ var COMMANDS = [
   { name: "Texture: Dots", key: "", run: "setTexture", arg: "dots", needs: "texture", group: "texture", also: ["background", "fill"] },
   { name: "Texture: Hatch", key: "", run: "setTexture", arg: "hatch", needs: "texture", group: "texture", also: ["background", "fill"] },
   { name: "Connect to another", key: "x", run: "toggleLinking", needs: "target", also: ["link"] },
+  { name: "Connections…", key: "", run: "openGroup", arg: "connections", needs: "connections",
+    opens: "connections", dynamic: true, also: ["label"] },
+  { name: "Edit label…", key: "enter", run: "beginLinkEdit", needs: "link" },
+  { name: "Reverse connector", key: "", run: "reverseLink", needs: "link" },
+  { name: "Remove connector", key: "del", run: "removeLink", needs: "link" },
   { name: "Remove its connectors", key: "X", run: "unlinkSelected", needs: "target", also: ["disconnect", "unlink"] },
   { name: "Unglue", key: "Z", run: "unglueTargets", needs: "target", also: ["detach", "let go"] },
   { name: "Duplicate", key: "ctrl+d", run: "duplicateTargets", needs: "target" },
@@ -1400,7 +1394,7 @@ var COMMANDS = [
 // What a command needs before it can do anything, and which of those are
 // about the thing that is selected — the set a menu of actions for a selection
 // offers, as opposed to everything the board can do.
-var SELECTION_NEEDS = ["target", "item", "group", "texture"]
+var SELECTION_NEEDS = ["target", "item", "group", "texture", "connections"]
 
 // An alias is a way in, not a name: it is matched from its start, the way a
 // name is, so `select all` answers "sel" and `rectangle` does not answer "a".
@@ -1424,7 +1418,7 @@ function aliasLeads(command, needle) {
 // `say` is the person's language: a command answers to its name there, and to
 // its English name and aliases as well, which is what every guide and every
 // other machine calls it.
-function matchCommands(query, scope, group, say) {
+function matchCommands(query, scope, group, say, linkSelected) {
   var typed = String(query === undefined ? "" : query).trim()
   var needle = typed.toLowerCase()
   var keyed = []
@@ -1441,6 +1435,11 @@ function matchCommands(query, scope, group, say) {
     if (group) { if (COMMANDS[i].group !== group) continue }
     else {
       if (needle === "" && COMMANDS[i].group) continue
+      // The item and connector menus use the same keys for different
+      // actions. Only offer the right set for the current cursor.
+      if (scope === "link" && COMMANDS[i].needs !== "link") continue
+      if (scope !== "link" && !linkSelected && COMMANDS[i].needs === "link") continue
+      if (linkSelected && SELECTION_NEEDS.indexOf(COMMANDS[i].needs) >= 0) continue
       if (scope === "selection" && SELECTION_NEEDS.indexOf(COMMANDS[i].needs) < 0) continue
     }
     if (needle === "") { rest.push(COMMANDS[i]); continue }
@@ -1473,6 +1472,44 @@ function groupTitle(group, say) {
   for (var i = 0; i < COMMANDS.length; i++)
     if (COMMANDS[i].opens === group) return String((say || asWritten)(COMMANDS[i].name)).replace(/…$/, "")
   return ""
+}
+
+var ITEM_NAMES = { note: "Note", rect: "Box", ellipse: "Ellipse", diamond: "Diamond", image: "Picture",
+                   line: "Line", arrow: "Arrow", "double-arrow": "Double-headed arrow", "dashed-line": "Dashed line" }
+function itemKindName(kind, say) {
+  return (say || asWritten)(Object.prototype.hasOwnProperty.call(ITEM_NAMES, kind) ? ITEM_NAMES[kind] : "Item")
+}
+
+// Build the list just when it is opened. One pass over the connectors, no
+// search through the item model for each far end. Long notes are clipped
+// before flattening whitespace or comparing the query. The entire label
+// stays searchable even in a narrow pane where only part of the row fits.
+var CONNECTION_WORDS = { to: "To %1", from: "From %1", labeled: "%1 · %2" }
+function connectionChoices(items, links, id, say) {
+  if (id < 0 || !links.count) return []
+  say = say || asWritten
+  var byId = idIndex(items), rows = []
+  var to = say(CONNECTION_WORDS.to), from = say(CONNECTION_WORDS.from), labeled = say(CONNECTION_WORDS.labeled)
+  for (var i = 0; i < links.count; i++) {
+    var link = links.get(i)
+    if (link.lfrom !== id && link.lto !== id) continue
+    var outward = link.lfrom === id
+    var at = byId[outward ? link.lto : link.lfrom]
+    if (at === undefined) continue
+    var item = items.get(at)
+    var text = notePreview(item.itext).slice(0, 40).replace(/\s+/g, " ").trim()
+    var peer = text || (itemKindName(item.kind, say) + " #" + item.iid)
+    var name = fillText(outward ? to : from, [peer])
+    if (link.llabel) name = fillText(labeled, [name, link.llabel])
+    rows.push({ name: name, key: "", needs: "", run: "selectLink", from: link.lfrom,
+                to: link.lto, literal: true })
+  }
+  return rows
+}
+
+function filterConnections(rows, query) {
+  var needle = query.trim().toLowerCase()
+  return needle === "" ? rows : rows.filter(function (row) { return row.name.toLowerCase().indexOf(needle) >= 0 })
 }
 
 // ------------------------------------------------------- earlier versions
@@ -1697,6 +1734,9 @@ function displayStrings() {
     }
   }
   for (var shape in VERSION_SHAPES) add(VERSION_SHAPES[shape])
+  for (var kind in ITEM_NAMES) add(ITEM_NAMES[kind])
+  add("Item")
+  for (var word in CONNECTION_WORDS) add(CONNECTION_WORDS[word])
   for (i = 0; i < WEEKDAYS.length; i++) add(WEEKDAYS[i])
   for (i = 0; i < MONTHS.length; i++) add(MONTHS[i])
   for (i = 0; i < EXPORT_PALETTE_NAMES.length; i++) {
@@ -1711,6 +1751,8 @@ function displayStrings() {
   add(UNCHECKED_PICTURE)
   add(FULL_ITEMS)
   add(FULL_LINKS)
+  add(TOO_LONG_LINK_LABEL)
+  add(TOO_MANY_LABEL_BYTES)
   add(TOO_LARGE)
   add(TOO_LONG_LIST)
   add("has a note longer than 1 MB")
@@ -1748,6 +1790,10 @@ var COMMAND_ICONS = {
   cycleKind: "\uf1b2",
   recolorItem: "\uf1fc",
   toggleLinking: "\uf0c1",
+  selectLink: "\uf0c1",
+  beginLinkEdit: "\uf040",
+  reverseLink: "\uf0ec",
+  removeLink: "\uf127",
   unlinkSelected: "\uf127",
   unglueTargets: "\uf127",
   duplicateTargets: "\uf24d",
@@ -1771,7 +1817,8 @@ var COMMAND_ICONS = {
   setCanvasBackground: "\uf03e",
   setCanvasColour: "\uf042",
   // A family's entry wears the glyph its members do.
-  openGroup: { texture: "\uf00a", layer: "\uf0dc", canvas: "\uf03e", png: "\uf03e", conflict: "\uf0a0", versions: "\uf1da" },
+  openGroup: { texture: "\uf00a", layer: "\uf0dc", canvas: "\uf03e", png: "\uf03e", conflict: "\uf0a0",
+               versions: "\uf1da", connections: "\uf0c1" },
   restoreVersion: "\uf1da",
   toggleWindowMode: "\uf2d0",
   // Columns for side by side, a stack of boxes for stacked.
@@ -1838,7 +1885,10 @@ var KEY_HELP_SECTIONS = [
     ["} / {", "bring right to the front / send right to the back"]
   ] },
   { title: "Connect", rows: [
-    ["x", "connect: x on one, click or tab to the other, x again"],
+    ["x", "connect for a labeled diagram · x on one, click or tab to the other, x again"],
+    [". then Connections", "select a connector on this item, or click the connector itself"],
+    ["enter / i on a connector", "edit the connector label · enter saves, esc cancels"],
+    [".", "reverse or remove the selected connector"],
     // Which of the two it will be is said on the line in the header while the
     // far end is being chosen, so this row says that there is a choice rather
     // than asking anyone to work out which side of it they are on.
@@ -1983,7 +2033,13 @@ function itemRows(items) {
 
 function linkRows(links) {
   var out = []
-  for (var i = 0; i < links.count; i++) out.push({ from: links.get(i).lfrom, to: links.get(i).lto })
+  for (var i = 0; i < links.count; i++) {
+    var link = links.get(i)
+    var row = { from: link.lfrom, to: link.lto }
+    var label = link.llabel
+    if (label) row.label = label
+    out.push(row)
+  }
   return out
 }
 
@@ -2101,13 +2157,21 @@ function itemModelRows(rows) {
 // screen is an item built on the shell's thread, about a millisecond each, so
 // a large board is added a slice at a time with frames drawn in between
 // rather than in one stall of seconds (tests/hostile.js). At least one row is
-// added each time, so it always finishes.
+// added each time, so it always finishes. Qt can defer expensive text
+// layout until after append returns. Also yield after half a million
+// code units so several near-limit notes don't all reach the same frame.
+// An unsliced fill (Infinity) still appends every row in one call.
 var FILL_SLICE_MS = 30
 function appendRows(items, made, from, ms) {
   var start = Date.now()
-  var at = from
+  var at = from, units = 0
   if (at >= made.length) return at
-  do { items.append(made[at++]) } while (at < made.length && Date.now() - start < ms)
+  do {
+    var row = made[at++]
+    items.append(row)
+    units += row.itext.length
+    if (ms !== Infinity && units >= MAX_NOTE_LENGTH / 2) break
+  } while (at < made.length && Date.now() - start < ms)
   return at
 }
 
@@ -2115,27 +2179,37 @@ function appendRows(items, made, from, ms) {
 // rather than left dangling.
 function fillLinks(links, items, rows) {
   links.clear()
-  if (!rows) return
-  var seen = {}
+  if (!rows || !rows.length) return
+  var seen = {}, made = []
   // One index of the items, rather than a scan of them per endpoint: loading a
   // board was costing time proportional to items times connectors.
-  var byId = idIndex(items)
+  var byId = idIndex(items), count = items.count
   for (var i = 0; i < rows.length; i++) {
     var l = rows[i]
     // Ends are item ids, which are numbers, so they are read as numbers: the
     // index is a plain object, and a name like "toString" is one every plain
     // object answers to. An id written as "3" still means item 3.
-    var from = num(l.from, 0)
-    var to = num(l.to, 0)
+    var from = typeof l.from === "number" ? l.from : num(l.from, 0)
+    var to = typeof l.to === "number" ? l.to : num(l.to, 0)
     // Both ends must exist, an item cannot be joined to itself, and the same
     // pair cannot appear twice; from/to retain its direction.
     if (from === to) continue
-    if (byId[from] === undefined || byId[to] === undefined) continue
-    var key = Math.min(from, to) + ":" + Math.max(from, to)
+    var a = byId[from], b = byId[to]
+    if (a === undefined || b === undefined) continue
+    // Pair row numbers in either direction without allocating a string
+    // per link. Both are below count, even for ids near MAX_ID. Only the
+    // pairs actually present have entries in this plain object.
+    var key = a < b ? a * count + b : b * count + a
     if (seen[key]) continue
     seen[key] = true
-    links.append({ lfrom: from, lto: to })
+    // Only the CLI can open a board over the limit for repair. Leave such
+    // text untouched until replaced, including a label padded with spaces.
+    var label = l.label && l.label.length > MAX_LINK_LABEL_LENGTH ? l.label : linkLabel(l.label)
+    made.push({ lfrom: from, lto: to, llabel: label })
   }
+  // A single ListModel insertion tells each pane to rebuild its connector
+  // cache once, even when a board opens with 20,000 connectors.
+  if (made.length) links.append(made)
 }
 
 function indexOfId(items, id) {
@@ -2182,17 +2256,23 @@ function newIds(items, next, count) {
 // that is broken.
 //
 // Version 6 was a board with its edit history, which Omarchyform 0.4.7 to
-// 0.4.10 kept in the file; version 7 adds item textures, and version 8 lines.
-// Older readers open these boards read-only to prevent feature loss. A board
-// writes the oldest version that holds what it has: 8 with a line in it, 7
-// with a texture, and 5 otherwise.
-var FORMAT_VERSION = 8
+// 0.4.10 kept in the file. Older readers open newer boards read-only, so keep
+// writing the oldest format that can carry everything on the board.
+var LABEL_VERSION = 9
+var FORMAT_VERSION = LABEL_VERSION
+var LINE_VERSION = 8
 var TEXTURE_VERSION = 7
 var PLAIN_VERSION = 5
 
+function boardVersion(rows, links) {
+  if (links.some(function (link) { return !!link.label })) return LABEL_VERSION
+  if (rows.some(function (row) { return isLine(row.kind) })) return LINE_VERSION
+  return rows.some(function (row) { return row.texture !== undefined }) ? TEXTURE_VERSION : PLAIN_VERSION
+}
+
 // A whole number from 1 to FORMAT_VERSION. "5" and 4.5 are not versions.
 function knownVersion(version) {
-  return version >= 1 && version <= FORMAT_VERSION && Math.floor(version) === version
+  return typeof version === "number" && version >= 1 && version <= FORMAT_VERSION && Math.floor(version) === version
 }
 
 // The longest a note can be. Text is laid out, marked up and written out on
@@ -2250,6 +2330,10 @@ function overlongNote(rows) {
 // arrives and wherever one grows, not trusted to have been kept elsewhere.
 var MAX_ITEMS = 5000
 var MAX_LINKS = 20000
+// The field counts UTF-16 code units. The whole board can carry that many
+// ASCII letters on every connector, or fewer letters in a multi-byte script.
+var MAX_LINK_LABEL_LENGTH = 64
+var MAX_LINK_LABEL_BYTES = 1280000
 // What a board's file may weigh: the most an import reads, and the most a
 // board in the library is read at, whoever put it there. BoardFiles.sh holds
 // max_board_bytes to the same.
@@ -2260,6 +2344,8 @@ function thousands(n) {
 }
 var FULL_ITEMS = "A board holds at most " + thousands(MAX_ITEMS) + " items"
 var FULL_LINKS = "A board holds at most " + thousands(MAX_LINKS) + " connectors"
+var TOO_LONG_LINK_LABEL = "has a connector label longer than " + MAX_LINK_LABEL_LENGTH + " characters"
+var TOO_MANY_LABEL_BYTES = "has more than " + thousands(MAX_LINK_LABEL_BYTES) + " bytes of connector labels"
 // What a board past MAX_BOARD_BYTES is, wherever it is turned away.
 var TOO_LARGE = "larger than " + MAX_BOARD_BYTES / 1048576 + " MB"
 // Why a board is read-only when its file was never read: said after the
@@ -2282,8 +2368,7 @@ var MAX_JSON_OPEN = 100000
 
 // Whether JSON.parse can read this without holding more than MAX_JSON_OPEN.
 // A text with fewer commas and brackets than that in all is settled by
-// counting them; anything else is walked, strings stepped over, which took
-// 208ms for a 34 MiB board (its own parse took 186ms). The walk also refuses
+// counting them; anything else is walked, strings stepped over. The walk refuses
 // anything nested deeper than the parser goes, rather than keep every level:
 // the parser stops there.
 function jsonFits(text) {
@@ -2293,23 +2378,45 @@ function jsonFits(text) {
   at = -1
   while (seen < MAX_JSON_OPEN && (at = text.indexOf("[", at + 1)) >= 0) seen++
   if (seen < MAX_JSON_OPEN) return true
+  // Inside an object, commas cost nothing. Step over a few complete strings
+  // and the text between them in one go. The sticky match starts exactly
+  // where we are and stops before any container or string with an escape.
+  var fields = /(?:[^"\\[\]{}]*"[^"\\]*"){1,16}/y
+  // Inside a string, consume ordinary characters or whole escape pairs.
+  // Bound the match below: a regexp over all 32 MiB can exhaust V8's stack.
+  var stringPart = /^(?:[^"\\]|\\[\s\S])+/g
   var open = [], held = 0, n = text.length
   for (var i = 0; i < n; i++) {
     var c = text.charCodeAt(i)
     if (c === 34) {
-      // A quote is the string's end unless an odd run of backslashes escapes it.
-      var end = i, slashes
-      do {
-        end = text.indexOf('"', end + 1)
-        if (end < 0) return true
-        slashes = 0
-        while (text.charCodeAt(end - 1 - slashes) === 92) slashes++
-      } while (slashes % 2 === 1)
+      var end = text.indexOf('"', i + 1)
+      if (end < 0) return true
+      if (text.charCodeAt(end - 1) === 92) {
+        // The first quote might be escaped. A backslash at the edge of
+        // a chunk stays for the next chunk, together with what it escapes.
+        end = i + 1
+        while (end < n && text.charCodeAt(end) !== 34) {
+          // Avoid copying a whole chunk for each short string.
+          if (end - i > 16) {
+            stringPart.lastIndex = 0
+            if (stringPart.test(text.slice(end, end + 1024))) {
+              end += stringPart.lastIndex
+              continue
+            }
+          }
+          end += text.charCodeAt(end) === 92 ? 2 : 1
+        }
+      }
       i = end
       continue
     }
     if (c === 91) { if (open.length >= 1024) return false; open.push(1); held++ }
-    else if (c === 123) { if (open.length >= 1024) return false; open.push(0) }
+    else if (c === 123) {
+      if (open.length >= 1024) return false
+      open.push(0)
+      fields.lastIndex = i + 1
+      if (fields.test(text)) i = fields.lastIndex - 1
+    }
     else if (c === 44) { if (open.length > 0 && open[open.length - 1] > 0) { open[open.length - 1]++; held++ } }
     else if (c === 93 || c === 125) held -= open.length > 0 ? open.pop() : 0
     else continue
@@ -2337,6 +2444,57 @@ function tooManyRows(data) {
   return ""
 }
 
+// Most short labels are ASCII. Qt can check that in one native scan, saving
+// a JS loop over up to 1.28 million code units on every edit and snapshot.
+var NON_ASCII = /[^\x00-\x7f]/
+
+// Count bytes without building an encoded copy. An unpaired surrogate is
+// replaced by U+FFFD in UTF-8. Stop as soon as the caller's budget is gone.
+function utf8Bytes(text, stopAfter) {
+  if (stopAfter === undefined && !NON_ASCII.test(text)) return text.length
+  var bytes = 0
+  for (var at = 0; at < text.length; at++) {
+    var c = text.charCodeAt(at)
+    if (c < 128) bytes++
+    else if (c < 2048) bytes += 2
+    else if (c >= 0xd800 && c <= 0xdbff && at + 1 < text.length
+             && text.charCodeAt(at + 1) >= 0xdc00 && text.charCodeAt(at + 1) <= 0xdfff) { bytes += 4; at++ }
+    else bytes += 3
+    if (bytes > stopAfter) break
+  }
+  return bytes
+}
+
+function fitsBoardBytes(text) {
+  if (text.length > MAX_BOARD_BYTES) return false
+  if (text.length * 3 <= MAX_BOARD_BYTES) return true
+  return utf8Bytes(text, MAX_BOARD_BYTES) <= MAX_BOARD_BYTES
+}
+
+// Count the raw text, including spaces, repeated pairs and dangling links,
+// before fillLinks drops unusable rows or folds a label onto a single line.
+function linkLabelLimit(rows) {
+  var bytes = 0
+  if (!rows) return ""
+  for (var i = 0; i < rows.length; i++) {
+    var text = rows[i].label
+    if (!text) continue
+    if (text.length > MAX_LINK_LABEL_LENGTH) return TOO_LONG_LINK_LABEL
+    bytes += utf8Bytes(text)
+    if (bytes > MAX_LINK_LABEL_BYTES) return TOO_MANY_LABEL_BYTES
+  }
+  return ""
+}
+
+// Most files already have one line per label. Test once before asking Qt
+// to build a replacement string for each of up to 20,000 connectors.
+var LINK_BREAK = /[\r\n\t\u2028\u2029]/
+function linkLabel(text) {
+  if (!text) return ""
+  if (LINK_BREAK.test(text)) text = text.replace(/\r\n|[\r\n\t\u2028\u2029]/g, " ")
+  return text.trim()
+}
+
 // Why a board cannot be opened as it is, said after its name, or "". Such a
 // board is shown the way an unreadable one is: empty, read-only, and its file
 // left alone for the command line to read and cut down.
@@ -2359,7 +2517,7 @@ function admitRead(data) {
 function boardLimit(data) {
   if (!data) return ""
   if (overlongNote(data.items) >= 0) return "has a note longer than 1 MB"
-  return tooManyRows(data)
+  return tooManyRows(data) || linkLabelLimit(data.links)
 }
 
 // The size at the front of a revision, as BoardFiles.sh writes one
@@ -2394,8 +2552,14 @@ function boardOf(parsed) {
     var rows = parsed[fields[f]]
     if (rows === undefined) continue
     if (!Array.isArray(rows)) return null
-    for (var i = 0; i < rows.length; i++)
+    for (var i = 0; i < rows.length; i++) {
       if (!rows[i] || typeof rows[i] !== "object" || Array.isArray(rows[i])) return null
+      if (fields[f] === "links" && rows[i].label !== undefined) {
+        // A field with that name on an older board was never a label.
+        if (parsed.version === undefined || parsed.version < LABEL_VERSION) delete rows[i].label
+        else if (typeof rows[i].label !== "string") return null
+      }
+    }
   }
   return {
     items: parsed.items ? parsed.items : (parsed.notes ? parsed.notes : []),
@@ -2420,14 +2584,13 @@ var FORMAT_MARKER = "omarchyform.board"
 
 function writeFile(items, links, nextId) {
   var rows = itemRows(items)
-  var version = rows.some(function (row) { return isLine(row.kind) }) ? FORMAT_VERSION
-    : rows.some(function (row) { return row.texture !== undefined }) ? TEXTURE_VERSION : PLAIN_VERSION
+  var edges = linkRows(links)
   return JSON.stringify({
     kind: FORMAT_MARKER,
-    version: version,
+    version: boardVersion(rows, edges),
     nextId: nextId,
     items: rows,
-    links: linkRows(links)
+    links: edges
   }, null, 2) + "\n"
 }
 
@@ -2507,7 +2670,7 @@ function layerMoves(count, indices, where) {
 // still opens there, with its pictures missing exactly as they are missing
 // today.
 function imageNames(items) {
-  var seen = {}
+  var seen = Object.create(null)
   var names = []
   for (var i = 0; i < items.count; i++) {
     var row = items.get(i)
@@ -2541,6 +2704,7 @@ var BASE64_BODY = /^[A-Za-z0-9+/\r\n]+={0,2}$/
 // accept should be refused before it is turned into bytes.
 var MAX_IMAGE_BYTES = 33554432
 var MAX_BUNDLE_BYTES = 16777216
+var MAX_BUNDLE_IMAGES = 128
 
 function decodedSize(base64) {
   var padding = base64.length > 1 && base64.charAt(base64.length - 1) === "="
@@ -2548,26 +2712,31 @@ function decodedSize(base64) {
   return Math.floor(base64.length * 3 / 4) - padding
 }
 
+function parsedObject(raw) {
+  if (typeof raw !== "string") return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null
+  var parsed
+  try { parsed = parseJson(raw) } catch (e) { return null }
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null
+}
+
 // How many pictures the file says it carries, whether or not they survive
 // being looked at. The difference between this and what sharedImages returns
 // is how much of the board did not arrive.
 function declaredImageCount(raw) {
-  var parsed
-  try { parsed = parseJson(raw) } catch (e) { return 0 }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return 0
+  var parsed = parsedObject(raw)
+  if (!parsed) return 0
   var images = parsed.images
   if (!images || typeof images !== "object" || Array.isArray(images)) return 0
   return Object.keys(images).length
 }
 
 function sharedImages(raw) {
-  var parsed
-  try { parsed = parseJson(raw) } catch (e) { return {} }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {}
+  var parsed = parsedObject(raw)
+  if (!parsed) return Object.create(null)
   var images = parsed.images
-  if (!images || typeof images !== "object" || Array.isArray(images)) return {}
-  var out = {}
-  var total = 0
+  if (!images || typeof images !== "object" || Array.isArray(images)) return Object.create(null)
+  var out = Object.create(null)
+  var total = 0, count = 0
   var names = Object.keys(images)
   for (var i = 0; i < names.length; i++) {
     var body = images[names[i]]
@@ -2576,8 +2745,9 @@ function sharedImages(raw) {
     var size = decodedSize(body)
     if (size <= 0 || size > MAX_IMAGE_BYTES) continue
     total += size
-    if (total > MAX_BUNDLE_BYTES) break
+    if (total > MAX_BUNDLE_BYTES || count >= MAX_BUNDLE_IMAGES) break
     out[names[i]] = body
+    count++
   }
   return out
 }
@@ -2595,7 +2765,8 @@ function sharedImages(raw) {
 // Every import comes through here, including a board that carries no pictures
 // at all: leaving the `images` key out must not be a way to keep the names.
 function importBoard(raw) {
-  var parsed = parseJson(raw), data = boardOf(parsed)
+  var parsed = typeof raw === "string" ? parseJson(raw) : raw
+  var data = boardOf(parsed)
   if (!data || boardLimit(data) !== "") throw new Error("Unsupported board")
   // Never reserialize arbitrary foreign trees: pretty-printing deeply nested
   // extra fields can amplify a small input into gigabytes on the shell thread.
@@ -2645,8 +2816,11 @@ function importBoard(raw) {
     var link = {}
     field(data.links[l], link, "from", true)
     field(data.links[l], link, "to", true)
+    var label = linkLabel(data.links[l].label)
+    if (label) link.label = label
     clean.links.push(link)
   }
+  if (clean.version === LABEL_VERSION) clean.version = boardVersion(rows, clean.links)
   return clean
 }
 
@@ -2662,16 +2836,7 @@ function withSharedImages(raw, landed) {
   var text = JSON.stringify(parsed) + "\n"
   // The normalized tree has bounded depth, so serialization itself cannot
   // amplify it. Still enforce the on-disk UTF-8 limit before staging.
-  var bytes = 0
-  for (var at = 0; at < text.length; at++) {
-    var c = text.charCodeAt(at)
-    if (c < 128) bytes++
-    else if (c < 2048) bytes += 2
-    else if (c >= 0xd800 && c <= 0xdbff && at + 1 < text.length
-             && text.charCodeAt(at + 1) >= 0xdc00 && text.charCodeAt(at + 1) <= 0xdfff) { bytes += 4; at++ }
-    else bytes += 3
-    if (bytes > MAX_BOARD_BYTES) throw new Error("Imported board is too large")
-  }
+  if (utf8Bytes(text, MAX_BOARD_BYTES) > MAX_BOARD_BYTES) throw new Error("Imported board is too large")
   return text
 }
 
@@ -2832,14 +2997,8 @@ function uniquePath(entries, dir, base, isDir) {
 // where each one came from, so putting it back is exact rather than a guess
 // from a flattened filename.
 
-function readTrash(raw) {
-  var parsed
-  try { parsed = parseJson(raw) } catch (e) { return [] }
-  return trashEntriesOf(parsed)
-}
-
-// The same, for an index already parsed: the library parses it once to check
-// its version and reads its entries from that.
+// Entries from an already-parsed trash index: the library parses it once to
+// check its version and reads its entries from that.
 function trashEntriesOf(parsed) {
   if (!parsed || !Array.isArray(parsed.entries)) return []
   var out = []
@@ -2869,16 +3028,12 @@ function trashFile(entries, relative, stamp) {
 }
 
 function withoutTrash(entries, file) {
-  var out = []
-  for (var i = 0; i < entries.length; i++) if (entries[i].file !== file) out.push(entries[i])
-  return out
+  return entries.filter(function (e) { return e.file !== file })
 }
 
 // Newest first: what you just deleted is what you are most likely after.
 function sortedTrash(entries) {
-  var out = entries.slice()
-  out.sort(function (a, b) { return a.at < b.at ? 1 : (a.at > b.at ? -1 : 0) })
-  return out
+  return entries.slice().sort(function (a, b) { return a.at < b.at ? 1 : (a.at > b.at ? -1 : 0) })
 }
 
 // ----------------------------------------------------------------------- theme
@@ -2895,72 +3050,6 @@ function parseThemeMode(toml) {
 // not say which it is.
 function isLightColor(r, g, b) {
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.5
-}
-
-// The shell draws its summoned surfaces — the menu, its panels, notifications —
-// with a border spec: a colour, four side widths, and a gradient at an angle if
-// the theme names one. Theme.qml reads the spec off the shell; these turn it
-// into something plain QtQuick can paint, so the board's panels wear the same
-// edge as the menu beside them without importing anything from the shell.
-
-// The four side widths a spec carries. A spec that is missing or malformed is
-// no border, rather than a panel that will not draw.
-function borderWidths(spec) {
-  function side(v) { var n = Number(v); return isFinite(n) && n > 0 ? n : 0 }
-  var w = spec && spec.widths ? spec.widths : {}
-  return { top: side(w.top), right: side(w.right), bottom: side(w.bottom), left: side(w.left) }
-}
-
-// Whether a Rectangle's own border can draw it: one colour, one width all round.
-function flatBorder(spec) {
-  var w = borderWidths(spec)
-  var graded = !!(spec && spec.gradient && spec.gradient.enabled)
-  return !graded && w.top === w.right && w.right === w.bottom && w.bottom === w.left
-}
-
-// Where a gradient at `angle` degrees starts and ends on a w-by-h surface.
-// The shell's own arithmetic (BorderGeometry.gradientEndpoints), so a panel
-// here shades the way the menu does rather than nearly the way.
-function gradientEndpoints(w, h, angle) {
-  w = Math.max(1, Number(w) || 1)
-  h = Math.max(1, Number(h) || 1)
-  var rad = (Number(angle) || 0) * Math.PI / 180
-  var dx = Math.cos(rad)
-  var dy = Math.sin(rad)
-  var len = (Math.abs(w * dx) + Math.abs(h * dy)) / 2
-  return { x1: w / 2 - dx * len, y1: h / 2 - dy * len, x2: w / 2 + dx * len, y2: h / 2 + dy * len }
-}
-
-// A gradient in QML has a fixed number of stops, so a theme's colours are
-// spread over them: evenly while there are colours, and the last one held for
-// the stops left over. Also the shell's own.
-function stopColor(colors, index) {
-  if (!colors || colors.length === 0) return "transparent"
-  return index < colors.length ? colors[index] : colors[colors.length - 1]
-}
-function stopPosition(colors, index) {
-  var count = colors ? colors.length : 0
-  if (count <= 1) return index === 0 ? 0 : 1
-  return index >= count ? 1 : index / (count - 1)
-}
-
-// The ring a border paints, as SVG path data for an odd-even fill: the outer
-// rectangle, and the inner one the side widths cut out of it. Corners follow
-// the theme's radius outside and give up the border's width inside.
-function ringPath(w, h, radius, widths) {
-  var t = widths.top, r = widths.right, b = widths.bottom, l = widths.left
-  var inner = Math.max(0, (Number(radius) || 0) - Math.max(t, r, b, l))
-  return roundedRectPath(0, 0, w, h, radius) + " " + roundedRectPath(l, t, w - l - r, h - t - b, inner)
-}
-function roundedRectPath(x, y, w, h, radius) {
-  if (!(w > 0) || !(h > 0)) return ""
-  var k = Math.max(0, Math.min(Number(radius) || 0, w / 2, h / 2))
-  if (k === 0) return "M " + x + " " + y + " H " + (x + w) + " V " + (y + h) + " H " + x + " Z"
-  function arc(ex, ey) { return " A " + k + " " + k + " 0 0 1 " + ex + " " + ey }
-  return "M " + (x + k) + " " + y + " H " + (x + w - k) + arc(x + w, y + k)
-    + " V " + (y + h - k) + arc(x + w - k, y + h)
-    + " H " + (x + k) + arc(x, y + h - k)
-    + " V " + (y + k) + arc(x + k, y) + " Z"
 }
 
 // -------------------------------------------------------------------- geometry
@@ -2993,16 +3082,7 @@ function nearest(items, fromIndex, dx, dy, pinnedMode) {
 }
 
 function bounds(items) {
-  if (items.count === 0) return null
-  var b = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity }
-  for (var i = 0; i < items.count; i++) {
-    var n = items.get(i)
-    b.minX = Math.min(b.minX, n.ix)
-    b.minY = Math.min(b.minY, n.iy)
-    b.maxX = Math.max(b.maxX, n.ix + n.iw)
-    b.maxY = Math.max(b.maxY, n.iy + n.ih)
-  }
-  return b
+  return boundsOf(items, null)
 }
 
 // ------------------------------------------------------------------ arranging
@@ -3011,16 +3091,18 @@ function bounds(items) {
 var ALIGN_EDGES = ["left", "right", "top", "bottom", "centreX", "centreY"]
 
 function boundsOf(items, indices) {
-  if (!indices || indices.length === 0) return null
-  var b = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity }
-  for (var i = 0; i < indices.length; i++) {
-    var n = items.get(indices[i])
-    b.minX = Math.min(b.minX, n.ix)
-    b.minY = Math.min(b.minY, n.iy)
-    b.maxX = Math.max(b.maxX, n.ix + n.iw)
-    b.maxY = Math.max(b.maxY, n.iy + n.ih)
+  var count = indices ? indices.length : items.count
+  if (!count) return null
+  var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+  for (var i = 0; i < count; i++) {
+    var n = items.get(indices ? indices[i] : i)
+    var x2 = n.ix + n.iw, y2 = n.iy + n.ih
+    if (n.ix < minX) minX = n.ix
+    if (n.iy < minY) minY = n.iy
+    if (x2 > maxX) maxX = x2
+    if (y2 > maxY) maxY = y2
   }
-  return b
+  return { minX: minX, minY: minY, maxX: maxX, maxY: maxY }
 }
 
 // Both of these return only the items that actually move, so the caller can
@@ -3137,25 +3219,30 @@ function idsInRect(items, minX, minY, maxX, maxY) {
   return out
 }
 
+// Fraction along (dx, dy) from an item's centre to its outline.
+function edgeScale(it, dx, dy) {
+  var hw = it.hw !== undefined ? it.hw : it.iw * 0.5
+  var hh = it.hh !== undefined ? it.hh : it.ih * 0.5
+  if (it.kind === "ellipse") return 1 / Math.sqrt((dx * dx) / (hw * hw) + (dy * dy) / (hh * hh))
+  if (it.kind === "diamond") return 1 / (Math.abs(dx) / hw + Math.abs(dy) / hh)
+  var sx = dx === 0 ? Infinity : hw / Math.abs(dx)
+  var sy = dy === 0 ? Infinity : hh / Math.abs(dy)
+  return sx < sy ? sx : sy
+}
+
 // Where a connector meets an item: walk from its centre toward the other end
 // until we cross its outline.
 function edgePoint(it, cx, cy, tx, ty) {
-  var dx = tx - cx
-  var dy = ty - cy
+  var dx = tx - cx, dy = ty - cy
   if (dx === 0 && dy === 0) return { x: cx, y: cy }
-  var scale
-  if (it.kind === "ellipse") {
-    scale = 1 / Math.sqrt(dx * dx / (it.iw * it.iw / 4) + dy * dy / (it.ih * it.ih / 4))
-  } else if (it.kind === "diamond") {
-    scale = 1 / (Math.abs(dx) / (it.iw / 2) + Math.abs(dy) / (it.ih / 2))
-  } else scale = Math.min(
-    dx === 0 ? Infinity : (it.iw / 2) / Math.abs(dx),
-    dy === 0 ? Infinity : (it.ih / 2) / Math.abs(dy))
+  var scale = edgeScale(it, dx, dy)
   return { x: cx + dx * scale, y: cy + dy * scale }
 }
 
 // How far either side of its line a connector's head opens, in radians.
 var ARROW_SPREAD = 0.42
+var HEAD_ALONG = Math.cos(ARROW_SPREAD)
+var HEAD_ACROSS = Math.sin(ARROW_SPREAD)
 
 // How far a connector drawn in the theme's foreground is held back: at full
 // strength it outweighs the items it joins. The board and a PNG export in the
@@ -3166,32 +3253,54 @@ var CONNECTOR_ALPHA = 0.55
 // Where a connector from item a to item b runs, in board units: from the edge
 // of one (fromX, fromY) to the edge of the other (toX, toY), along the line
 // between their centres, with a filled head of length `head` whose back
-// corners are (leftX, leftY) and (rightX, rightY). The board and an exported
-// picture both draw from this, so the two cannot disagree about where a
-// connector is — which a label placed against it will depend on. How long the
-// head is, how heavy the line, in what colour and through which camera stays
-// with each of them.
+// corners are (leftX, leftY) and (rightX, rightY). The board and PNG export
+// share these points for drawing, hit testing and placing a midpoint label.
 //
 // `gap` keeps both ends a little off the items' edges, and the head shrinks to
 // fit between two items that nearly touch. Two items that overlap have no line
 // between them to draw: `visible` is false.
-function connectorGeometry(a, b, head, gap) {
-  var acx = a.ix + a.iw / 2, acy = a.iy + a.ih / 2
-  var bcx = b.ix + b.iw / 2, bcy = b.iy + b.ih / 2
-  var from = edgePoint(a, acx, acy, bcx, bcy)
-  var to = edgePoint(b, bcx, bcy, acx, acy)
-  var angle = Math.atan2(to.y - from.y, to.x - from.x)
-  var distance = Math.sqrt(Math.pow(to.x - from.x, 2) + Math.pow(to.y - from.y, 2))
-  var visible = (to.x - from.x) * (bcx - acx) + (to.y - from.y) * (bcy - acy) > 0
-  var inset = Math.min(gap || 0, distance / 4)
-  from.x += inset * Math.cos(angle); from.y += inset * Math.sin(angle)
-  to.x -= inset * Math.cos(angle); to.y -= inset * Math.sin(angle)
-  head = Math.min(head, Math.max(0, distance - 2 * inset) * 0.45)
+function connectorGeometry(a, b, head, gap, label) {
+  var acx = a.cx !== undefined ? a.cx : a.ix + a.iw * 0.5
+  var acy = a.cy !== undefined ? a.cy : a.iy + a.ih * 0.5
+  var bcx = b.cx !== undefined ? b.cx : b.ix + b.iw * 0.5
+  var bcy = b.cy !== undefined ? b.cy : b.iy + b.ih * 0.5
+  var cdx = bcx - acx, cdy = bcy - acy
+  var text = label || ""
+  if (cdx === 0 && cdy === 0) {
+    return {
+      visible: false, from: a.iid, to: b.iid,
+      fromX: acx, fromY: acy, toX: bcx, toY: bcy,
+      leftX: bcx, leftY: bcy, rightX: bcx, rightY: bcy, label: text
+    }
+  }
+  var sa = edgeScale(a, cdx, cdy)
+  var sb = edgeScale(b, -cdx, -cdy)
+  var span = 1 - sa - sb
+  var fromX = acx + cdx * sa, fromY = acy + cdy * sa
+  var toX = bcx - cdx * sb, toY = bcy - cdy * sb
+  if (span <= 0) {
+    return {
+      visible: false, from: a.iid, to: b.iid,
+      fromX: fromX, fromY: fromY, toX: toX, toY: toY,
+      leftX: toX, leftY: toY, rightX: toX, rightY: toY, label: text
+    }
+  }
+  var centerDist = Math.sqrt(cdx * cdx + cdy * cdy)
+  var distance = centerDist * span
+  var ux = cdx / centerDist, uy = cdy / centerDist
+  var inset = gap ? (gap < distance * 0.25 ? gap : distance * 0.25) : 0
+  fromX += inset * ux; fromY += inset * uy
+  toX -= inset * ux; toY -= inset * uy
+  var maxHead = (distance - 2 * inset) * 0.45
+  if (head > maxHead) head = maxHead > 0 ? maxHead : 0
+  var baseX = toX - head * HEAD_ALONG * ux, baseY = toY - head * HEAD_ALONG * uy
+  var wing = head * HEAD_ACROSS
   return {
-    visible: visible,
-    fromX: from.x, fromY: from.y, toX: to.x, toY: to.y,
-    leftX: to.x - head * Math.cos(angle - ARROW_SPREAD), leftY: to.y - head * Math.sin(angle - ARROW_SPREAD),
-    rightX: to.x - head * Math.cos(angle + ARROW_SPREAD), rightY: to.y - head * Math.sin(angle + ARROW_SPREAD)
+    visible: true, from: a.iid, to: b.iid,
+    fromX: fromX, fromY: fromY, toX: toX, toY: toY,
+    leftX: baseX - wing * uy, leftY: baseY + wing * ux,
+    rightX: baseX + wing * uy, rightY: baseY - wing * ux,
+    label: text
   }
 }
 
@@ -3200,36 +3309,259 @@ function connectorGeometry(a, b, head, gap) {
 // centres holds it; `margin` is room for the head and the stroke. A connector
 // crossing the view with both ends outside it is kept.
 function connectorInView(a, b, left, top, right, bottom, margin) {
-  var ax = a.ix + a.iw / 2, ay = a.iy + a.ih / 2
-  var bx = b.ix + b.iw / 2, by = b.iy + b.ih / 2
-  return Math.max(ax, bx) + margin >= left && Math.min(ax, bx) - margin <= right
-    && Math.max(ay, by) + margin >= top && Math.min(ay, by) - margin <= bottom
+  var ax = a.cx !== undefined ? a.cx : a.ix + a.iw * 0.5
+  var bx = b.cx !== undefined ? b.cx : b.ix + b.iw * 0.5
+  if ((ax < left - margin && bx < left - margin) || (ax > right + margin && bx > right + margin)) return false
+  var ay = a.cy !== undefined ? a.cy : a.iy + a.ih * 0.5
+  var by = b.cy !== undefined ? b.cy : b.iy + b.ih * 0.5
+  return !((ay < top - margin && by < top - margin) || (ay > bottom + margin && by > bottom + margin))
 }
 
 // The geometry of every connector that can touch the view, those at the
 // selected item apart. `ends` holds each connector's two item ids in turn,
 // `rows` plain copies of the items and `byId` which row holds each id: what
 // Board.qml keeps beside its models, because reading a ListModel row costs
-// more than the arithmetic. Here rather than in the board, so the walk's two
-// calls a connector stay inside this library.
+// more than the arithmetic. When `pairs` is provided, it carries the already
+// resolved row indices so the hot paint loop skips hash lookups altogether.
 //
 // `inside` says whether every connector lies wholly within the view, its head
 // and stroke included: a drawing of them that does can be moved with the
 // camera, since nothing it leaves out could come into view.
-function connectorsInView(byId, rows, ends, left, top, right, bottom, head, gap, selectedId) {
+function connectorsInView(byId, rows, ends, left, top, right, bottom, head, gap, selectedId, labels, size, pairs) {
   var normal = [], highlighted = [], inside = true
+  var hasLabels = !!(labels && labels.length), hasPairs = !!pairs
+  var baseLeft = left - head, baseRight = right + head, baseTop = top - head, baseBottom = bottom + head
   for (var i = 0; i < ends.length; i += 2) {
-    var ai = byId[ends[i]], bi = byId[ends[i + 1]]
-    if (ai === undefined || bi === undefined) continue
+    var ai = hasPairs ? pairs[i] : byId[ends[i]]
+    var bi = hasPairs ? pairs[i + 1] : byId[ends[i + 1]]
+    if (ai === undefined || bi === undefined || ai < 0 || bi < 0) continue
     var a = rows[ai], b = rows[bi]
-    if (!connectorInView(a, b, left, top, right, bottom, head)) { inside = false; continue }
-    if (inside && !connectorWithin(a, b, left, top, right, bottom, head)) inside = false
-    var g = connectorGeometry(a, b, head, gap)
+    var ax = a.cx !== undefined ? a.cx : a.ix + a.iw * 0.5
+    var bx = b.cx !== undefined ? b.cx : b.ix + b.iw * 0.5
+    var label = hasLabels ? (labels[i >> 1] || "") : ""
+    var m = head, l = baseLeft, r = baseRight, t = baseTop, bt = baseBottom
+    if (label) {
+      var lm = (label.length + 2) * size
+      if (lm > head) { m = lm; l = left - m; r = right + m; t = top - m; bt = bottom + m }
+    }
+    if ((ax < l && bx < l) || (ax > r && bx > r)) { inside = false; continue }
+    var ay = a.cy !== undefined ? a.cy : a.iy + a.ih * 0.5
+    var by = b.cy !== undefined ? b.cy : b.iy + b.ih * 0.5
+    if ((ay < t && by < t) || (ay > bt && by > bt)) { inside = false; continue }
+    if (inside && (ax - m < left || bx - m < left || ax + m > right || bx + m > right
+        || ay - m < top || by - m < top || ay + m > bottom || by + m > bottom)) inside = false
+    var g = connectorGeometry(a, b, head, gap, label)
     if (!g.visible) continue
     if (ends[i] === selectedId || ends[i + 1] === selectedId) highlighted.push(g)
     else normal.push(g)
   }
   return { normal: normal, highlighted: highlighted, inside: inside }
+}
+
+// Work in the drawing's pixel space. Export draws in board units, then scales
+// the whole scene. Only measure one caption per cell, highest priority first.
+// Each caption reserves the cells it covers. Check actual ink boxes there so
+// two adjacent captions that share a cell at their edges can both be shown.
+// A cell holds the corners of only a handful of nonintersecting boxes.
+function connectorLabels(lines, marked, metrics, zoom, camX, camY, scale, width, viewHeight) {
+  var centers = {}, cells = {}, labels = [], widths = Object.create(null)
+  // Keep the text at reading size when zoomed out. Tighten only its padding
+  // so adjacent branches can still show both outcomes at the smallest zoom.
+  var height = Math.ceil(metrics.height) + (zoom < 1 ? 3 : 6)
+  var halfHeight = height * 0.5
+  var halfZoom = zoom * 0.5
+  var cell = Math.max(12 / scale, halfHeight)
+  // Reserve the same midpoint cells as before, but look up occupied
+  // rectangles in wider buckets. A long label spans fewer of them.
+  var column = cell * 4
+  function overlaps(list, left, top, w) {
+    if (!list) return false
+    for (var n = 0; n < list.length; n++) {
+      var other = list[n]
+      if (Math.abs(other.top - top) < height && left < other.left + other.w && other.left < left + w) return true
+    }
+    return false
+  }
+  function place(list, highlight) {
+    for (var i = list.length - 1; i >= 0; i--) {
+      var g = list[i]
+      if (!g.label) continue
+      var x = (g.fromX + g.toX) * halfZoom + camX
+      var y = (g.fromY + g.toY) * halfZoom + camY
+      // Thousands of strokes can start on one visible item and end far
+      // away. Avoid shaping their offscreen text. Export needs the full
+      // extent to size its frame, so it leaves the viewport unspecified.
+      if (width !== undefined) {
+        if (y + height < 0 || y - height > viewHeight) continue
+        var margin = (g.label.length + 2) * height
+        if (x + margin < 0 || x - margin > width) continue
+      }
+      var r = Math.floor(y / cell), c = Math.floor(x / cell)
+      var used = centers[r] || (centers[r] = {})
+      if (used[c]) continue
+      used[c] = true
+      // If the midpoint is already covered, even the narrowest possible
+      // caption would overlap. Avoid asking Qt to shape the text at all.
+      var top = Math.round(y - halfHeight)
+      if (cells[r] && overlaps(cells[r][Math.floor(x / column)], x, top, 0)) continue
+      var w = widths[g.label]
+      if (w === undefined) {
+        w = Math.ceil(metrics.advanceWidth(g.label)) + 12
+        widths[g.label] = w
+      }
+      var left = Math.round(x - w * 0.5)
+      var x0 = Math.floor(left / column), x1 = Math.floor((left + w) / column)
+      var y0 = Math.floor(top / cell), y1 = Math.floor((top + height) / cell)
+      var taken = false
+      for (r = y0; r <= y1 && !taken; r++) {
+        if (!cells[r]) continue
+        for (c = x0; c <= x1; c++)
+          if (overlaps(cells[r][c], left, top, w)) { taken = true; break }
+      }
+      if (taken) continue
+      var box = { link: g, left: left, top: top, w: w, h: height, highlight: highlight }
+      for (var row = y0; row <= y1; row++) {
+        var occupied = cells[row] || (cells[row] = {})
+        for (var col = x0; col <= x1; col++) {
+          if (occupied[col]) occupied[col].push(box)
+          else occupied[col] = [box]
+        }
+      }
+      labels.push(box)
+    }
+  }
+  place(marked, true)
+  place(lines, false)
+  return labels
+}
+
+// The canvas and PNG share the batch, including the open triangles: Qt's
+// closePath walks every preceding head, whereas fill closes them all at once.
+function paintConnectors(ctx, lines, zoom, camX, camY) {
+  if (!lines.length) return
+  var halfZoom = zoom * 0.5
+  ctx.beginPath()
+  for (var i = 0; i < lines.length; i++) {
+    var g = lines[i]
+    ctx.moveTo(g.fromX * zoom + camX, g.fromY * zoom + camY)
+    ctx.lineTo((g.leftX + g.rightX) * halfZoom + camX, (g.leftY + g.rightY) * halfZoom + camY)
+  }
+  ctx.stroke()
+  ctx.beginPath()
+  for (var j = 0; j < lines.length; j++) {
+    var arrow = lines[j]
+    ctx.moveTo(arrow.toX * zoom + camX, arrow.toY * zoom + camY)
+    ctx.lineTo(arrow.leftX * zoom + camX, arrow.leftY * zoom + camY)
+    ctx.lineTo(arrow.rightX * zoom + camX, arrow.rightY * zoom + camY)
+  }
+  ctx.fill()
+}
+
+function labelChipPath(ctx, x, y, w, h, r) {
+  var k = Math.min(r, w * 0.5, h * 0.5)
+  ctx.beginPath()
+  ctx.moveTo(x + k, y)
+  ctx.lineTo(x + w - k, y)
+  ctx.quadraticCurveTo(x + w, y, x + w, y + k)
+  ctx.lineTo(x + w, y + h - k)
+  ctx.quadraticCurveTo(x + w, y + h, x + w - k, y + h)
+  ctx.lineTo(x + k, y + h)
+  ctx.quadraticCurveTo(x, y + h, x, y + h - k)
+  ctx.lineTo(x, y + k)
+  ctx.quadraticCurveTo(x, y, x + k, y)
+  ctx.closePath()
+}
+
+// Canvas fillText consumes literal text. Never send these strings to a rich
+// text component. Keep the same font here and in the layout metrics.
+function paintConnectorLabels(ctx, labels, palette, fontSize) {
+  if (!labels.length) return
+  var border = palette.borderWidth
+  var radius = Math.max(0, Number(palette.cornerRadius) || 0)
+  var hairline = palette.connector || palette.foreground
+  function strokeBox(x, y, w, h, lw) {
+    var ins = lw * 0.5, sw = Math.max(0, w - lw), sh = Math.max(0, h - lw)
+    ctx.lineWidth = lw
+    if (radius > 0) { labelChipPath(ctx, x + ins, y + ins, sw, sh, Math.max(0, radius - ins)); ctx.stroke() }
+    else ctx.strokeRect(x + ins, y + ins, sw, sh)
+  }
+  ctx.font = fontSize + 'px "' + String(palette.fontFamily).replace(/["\\]/g, "") + '"'
+  ctx.textAlign = "center"
+  ctx.textBaseline = "middle"
+  for (var i = 0; i < labels.length; i++) {
+    var box = labels[i]
+    ctx.globalAlpha = 1
+    ctx.fillStyle = palette.canvasBackground
+    if (radius > 0) { labelChipPath(ctx, box.left, box.top, box.w, box.h, radius); ctx.fill() }
+    else ctx.fillRect(box.left, box.top, box.w, box.h)
+    if (box.highlight) {
+      ctx.fillStyle = palette.accent
+      ctx.globalAlpha = 0.14
+      if (radius > 0) ctx.fill()
+      else ctx.fillRect(box.left, box.top, box.w, box.h)
+      ctx.globalAlpha = 1
+      ctx.strokeStyle = palette.accent
+      strokeBox(box.left, box.top, box.w, box.h, border)
+    } else {
+      ctx.globalAlpha = 0.28
+      ctx.strokeStyle = hairline
+      strokeBox(box.left, box.top, box.w, box.h, 1)
+    }
+    ctx.globalAlpha = 1
+    ctx.fillStyle = palette.foreground
+    ctx.fillText(box.link.label, box.left + box.w * 0.5, box.top + box.h * 0.5)
+  }
+}
+
+function segmentDistanceSquared(x, y, ax, ay, bx, by) {
+  var dx = bx - ax, dy = by - ay, length2 = dx * dx + dy * dy
+  var t = length2 === 0 ? 0 : Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / length2))
+  var px = ax + t * dx - x, py = ay + t * dy - y
+  return px * px + py * py
+}
+
+// A head can be wider than the pointer tolerance at high zoom. Include its
+// triangular surface and the distance to each of its edges.
+function connectorDistanceSquared(g, x, y) {
+  var distance = segmentDistanceSquared(x, y, g.fromX, g.fromY, g.toX, g.toY)
+  var lx = g.leftX - g.toX, ly = g.leftY - g.toY
+  var rx = g.rightX - g.toX, ry = g.rightY - g.toY
+  var dx = x - g.toX, dy = y - g.toY
+  var a = dx * ry - dy * rx, b = lx * dy - ly * dx
+  if (a >= 0 && b >= 0 && a + b <= lx * ry - ly * rx) return 0
+  return Math.min(distance, segmentDistanceSquared(dx, dy, lx, ly, 0, 0),
+    segmentDistanceSquared(dx, dy, rx, ry, 0, 0), segmentDistanceSquared(dx, dy, lx, ly, rx, ry))
+}
+
+function pickConnector(lines, labels, x, y, zoom, camX, camY, selectedId, selectedLink) {
+  for (var j = 0; j < labels.length; j++) {
+    var box = labels[j]
+    if (x >= box.left && x <= box.left + box.w && y >= box.top && y <= box.top + box.h)
+      return { from: box.link.from, to: box.link.to }
+  }
+  x = (x - camX) / zoom
+  y = (y - camY) / zoom
+  var reach = 8 / zoom, best = reach * reach, picked = null, onTop = false
+  for (var i = 0; i < lines.length; i++) {
+    var g = lines[i]
+    if (x < Math.min(g.fromX, g.leftX, g.rightX, g.toX) - reach
+        || x > Math.max(g.fromX, g.leftX, g.rightX, g.toX) + reach
+        || y < Math.min(g.fromY, g.leftY, g.rightY, g.toY) - reach
+        || y > Math.max(g.fromY, g.leftY, g.rightY, g.toY) + reach) continue
+    var distance = connectorDistanceSquared(g, x, y)
+    if (distance > best) continue
+    var highlighted = connectorHighlighted(g, selectedId, selectedLink)
+    if (distance === best && onTop && !highlighted) continue
+    picked = g
+    best = distance
+    onTop = highlighted
+  }
+  return picked ? { from: picked.from, to: picked.to } : null
+}
+
+function connectorHighlighted(g, selectedId, selectedLink) {
+  return selectedLink ? g.from === selectedLink.from && g.to === selectedLink.to
+                      : g.from === selectedId || g.to === selectedId
 }
 
 // Whether a connector lies wholly within the view: the box round the centres

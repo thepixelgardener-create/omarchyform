@@ -3,6 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import "BoardStore.js" as Store
 import "kit/Theme" as Kit
+import "kit/Ui" as O
 
 // The canvas surface. Hosted by either the fullscreen overlay or the windowed
 // toplevel; both share one controller, so switching never loses your place.
@@ -21,7 +22,8 @@ FocusScope {
   readonly property real canvasTop: Math.max(headerHeight,
     banner.visible ? banner.y + banner.height : 0,
     status.visible ? status.y + status.height : 0,
-    findLine.visible ? findLine.y + findLine.height : 0)
+    findLine.visible ? findLine.y + findLine.height : 0,
+    linkLine.visible ? linkLine.y + linkLine.height : 0)
 
   property string exportDestination: ""
 
@@ -47,14 +49,28 @@ FocusScope {
   }
 
   function repaintGrid() { grid.requestPaint() }
-  function repaintLinks() { linkCanvas.requestPaint() }
+  function repaintLinks(force) {
+    var drawing = board.linkDrawing
+    var moved = !drawing || drawing.camX !== board.ctl.camX || drawing.camY !== board.ctl.camY
+    var canSlide = drawing && drawing.inside && drawing.zoom === board.ctl.zoom && board.ctl.linkingFrom < 0
+    if (force || board.linksDirty || board.linkIndexDirty || !drawing || drawing.zoom !== board.ctl.zoom
+        || board.indexedItems !== board.ctl.items || board.indexedLinks !== board.ctl.links
+        || (moved && !canSlide)) {
+      board.linksDirty = true
+      linkCanvas.requestPaint()
+    }
+    // Its visibility handler requests the first paint when needed.
+    if (linkOverlay.visible) linkOverlay.requestPaint()
+  }
+  property bool linksDirty: true
+  property var linkDrawing: null
 
   // Which row each item id is on, for the connectors. Built again only when
   // rows come or go or move, or the pane shows other items: an item's id never
   // changes in place, and a drag only changes where it is.
   //
   // Beside it, a plain copy of what the connectors read: each item's place,
-  // size and kind, and each connector's two ends. Reading a ListModel row
+  // size and kind, and each connector's ends and label. Reading a ListModel row
   // costs more than the arithmetic done with it, and every paint read three
   // for every connector: on a board of 5,000 items and 20,000 connectors the
   // walk took 78 ms through the models and 17 through the copies
@@ -63,12 +79,10 @@ FocusScope {
   // however many of its values changed, so a drag of the whole board reads
   // each row once a frame rather than once for each value written.
   //
-  // A board's items arrive a slice at a time, a paint between slices, before
-  // any of its connectors: until there is a connector to walk only the index
-  // is kept, as it was before the copy, and copying every item so far on
-  // every slice made a 5,000-item board take a second longer to open. Its
-  // connectors then arrive one by one, so a model saying it changed costs
-  // nothing more once the copy is already marked out of date.
+  // A board's items arrive a slice at a time, before any of its connectors.
+  // Leave the index dirty across those slices. The first connector, preview
+  // or explicit repaint will build it once from the rows then present.
+  // The connectors arrive in one insertion after the last item.
   property var indexedItems: null
   property var linkIndex: ({})
   property bool linkIndexDirty: false
@@ -76,16 +90,19 @@ FocusScope {
   property var staleRows: ({})
   property var indexedLinks: null
   property var linkEnds: []
+  property var linkLabels: []
+  property var linkPairs: null
   property bool linkEndsDirty: false
   function invalidateLinkIndex() {
     if (board.linkIndexDirty) return
     board.linkIndexDirty = true
-    board.repaintLinks()
+    if (!board.ctl.links.count && !board.linkEnds.length && board.ctl.linkingFrom < 0) return
+    board.repaintLinks(true)
   }
   function invalidateLinkEnds() {
     if (board.linkEndsDirty) return
     board.linkEndsDirty = true
-    board.repaintLinks()
+    board.repaintLinks(true)
   }
   Connections {
     target: board.ctl.items
@@ -94,7 +111,11 @@ FocusScope {
     function onRowsMoved() { board.invalidateLinkIndex() }
     function onModelReset() { board.invalidateLinkIndex() }
     function onDataChanged(topLeft, bottomRight) {
-      if (board.itemRows === null) return
+      if (board.itemRows === null) {
+        if (board.ctl.linkingFrom >= 0) linkOverlay.requestPaint()
+        return
+      }
+      if (!board.linksDirty) board.repaintLinks(true)
       for (var r = topLeft.row; r <= bottomRight.row; r++) board.staleRows[r] = true
     }
   }
@@ -107,18 +128,26 @@ FocusScope {
     function onDataChanged() { board.invalidateLinkEnds() }
   }
   function itemRow(it) {
-    return { iid: it.iid, kind: it.kind, ix: it.ix, iy: it.iy, iw: it.iw, ih: it.ih }
+    var hw = it.iw * 0.5, hh = it.ih * 0.5
+    return { iid: it.iid, kind: it.kind, ix: it.ix, iy: it.iy, iw: it.iw, ih: it.ih,
+             hw: hw, hh: hh, cx: it.ix + hw, cy: it.iy + hh }
   }
   // Brings the index and the copies up to the models, before a paint walks them.
   function indexConnectors() {
     var items = board.ctl.items, links = board.ctl.links
-    if (board.indexedLinks !== links || board.linkEndsDirty) {
-      var ends = []
-      for (var k = 0; k < links.count; k++) {
-        var l = links.get(k)
+    var endsChanged = board.indexedLinks !== links || board.linkEndsDirty
+    if (endsChanged) {
+      const ends = [], labels = []
+      for (let k = 0; k < links.count; k++) {
+        const l = links.get(k)
         ends.push(l.lfrom, l.lto)
+        // A sparse list by row, never by id. Leave it empty for a board
+        // with no captions so it needs no text layout or overlay when idle.
+        const label = l.llabel
+        if (label) labels[k] = label
       }
       board.linkEnds = ends
+      board.linkLabels = labels
       board.indexedLinks = links
       board.linkEndsDirty = false
     }
@@ -153,46 +182,88 @@ FocusScope {
       board.indexedItems = items
       board.linkIndexDirty = false
     } else if (!copying) board.itemRows = null
+    if (!copying) {
+      board.linkPairs = null
+    } else if (endsChanged || rebuild || !board.linkPairs) {
+      const endsNow = board.linkEnds, byId = board.linkIndex
+      const pairs = new Array(endsNow.length)
+      for (let p = 0; p < endsNow.length; p++) {
+        const at = byId[endsNow[p]]
+        pairs[p] = at === undefined ? -1 : at
+      }
+      board.linkPairs = pairs
+    }
   }
   // The geometry of every connector that can touch the given part of the
   // board, in board units, the selected item's apart: what a paint draws.
   function connectorsInView(left, top, right, bottom, head, zoom, selectedId) {
     return Store.connectorsInView(board.linkIndex, board.itemRows, board.linkEnds,
-      left, top, right, bottom, head, 2 / zoom, selectedId)
-  }
-  // The selected item's connectors are drawn in the accent.
-  Connections {
-    target: board.ctl
-    function onSelectedIndexChanged() { board.repaintLinks() }
+      left, top, right, bottom, head, 2 / zoom, selectedId,
+      board.linkLabels.length ? board.linkLabels : null, labelMetrics.font.pixelSize / zoom,
+      board.linkPairs)
   }
 
-  // Connectors as the board draws them: the lines and heads that
-  // Store.connectorGeometry worked out in board units, through the camera, in
-  // one stroke and one fill for the lot rather than two draw calls each. The
-  // line stops at the base of its head, so a round cap never pokes through the
-  // point. The camera is passed in rather than asked for through
-  // ctl.toScreenX: this runs for every corner of every connector on every
-  // frame of a pan, and a call into the controller costs more than the
-  // arithmetic it does. The heads are left open for fill() to close: Context2D's
-  // closePath measures the whole path it is given, so closing each head in
-  // the one path they share took 1.2 seconds for 16,000 of them.
-  function paintConnectors(ctx, geometries, zoom, camX, camY) {
-    ctx.beginPath()
-    for (var i = 0; i < geometries.length; i++) {
-      var g = geometries[i]
-      ctx.moveTo(g.fromX * zoom + camX, g.fromY * zoom + camY)
-      ctx.lineTo((g.leftX + g.rightX) / 2 * zoom + camX, (g.leftY + g.rightY) / 2 * zoom + camY)
-    }
-    ctx.stroke()
-    ctx.beginPath()
-    for (var j = 0; j < geometries.length; j++) {
-      var arrow = geometries[j]
-      ctx.moveTo(arrow.toX * zoom + camX, arrow.toY * zoom + camY)
-      ctx.lineTo(arrow.leftX * zoom + camX, arrow.leftY * zoom + camY)
-      ctx.lineTo(arrow.rightX * zoom + camX, arrow.rightY * zoom + camY)
-    }
-    ctx.fill()
+  FontMetrics {
+    id: labelMetrics
+    font.family: board.theme.fontFamily
+    font.pixelSize: Math.round(board.theme.fontBody * Math.max(1, board.ctl.zoom))
+    onFontChanged: board.repaintLinks(true)
   }
+
+  // Cache the very geometry to which a click is compared. The two canvases
+  // can paint in either order. The first builds it, the second reuses it.
+  function currentLines() {
+    if (!board.linksDirty && !board.linkIndexDirty && board.linkDrawing && board.indexedItems === board.ctl.items
+        && board.indexedLinks === board.ctl.links) return board.linkDrawing
+    board.indexConnectors()
+    var zoom = board.ctl.zoom, camX = board.ctl.camX, camY = board.ctl.camY
+    var head = Math.max(8, 9 * zoom) / zoom
+    var shown = board.connectorsInView(-camX / zoom, -camY / zoom,
+      (board.width - camX) / zoom, (board.height - camY) / zoom, head, zoom, -1)
+    board.linkDrawing = { lines: shown.normal, total: board.ctl.links.count, inside: shown.inside,
+      camX: camX, camY: camY, zoom: zoom, head: head }
+    board.linksDirty = false
+    return board.linkDrawing
+  }
+
+  function linkDetails(drawing) {
+    var selected = board.ctl.selectedLink
+    var items = board.ctl.items, index = board.ctl.selectedIndex
+    var id = index >= 0 && index < items.count ? items.get(index).iid : -1
+    var last = drawing.details
+    if (last && last.selected === selected && last.itemId === id) return last
+    var lines = drawing.lines, marked = []
+    if (selected) {
+      const sf = selected.from, st = selected.to
+      for (let i = 0; i < lines.length; i++)
+        if (lines[i].from === sf && lines[i].to === st) { marked.push(lines[i]); break }
+    } else if (id >= 0) {
+      for (let i = 0; i < lines.length; i++)
+        if (lines[i].from === id || lines[i].to === id) marked.push(lines[i])
+    }
+    var labels = board.linkLabels.length
+      ? Store.connectorLabels(lines, marked, labelMetrics, drawing.zoom, drawing.camX, drawing.camY,
+                              1, board.width, board.height) : []
+    drawing.details = { selected: selected, itemId: id, marked: marked, labels: labels }
+    return drawing.details
+  }
+
+  function pickConnector(x, y) {
+    var drawing = board.currentLines(), details = board.linkDetails(drawing)
+    // A cached pan translates both canvases to the nearest device pixel.
+    return Store.pickConnector(drawing.lines, details.labels,
+      x - linkLayer.x, y - linkLayer.y, drawing.zoom, drawing.camX, drawing.camY,
+      details.itemId, details.selected)
+  }
+
+  Connections {
+    target: board.ctl
+    function onDocSerialChanged() { board.repaintLinks(true) }
+    function onSelectedIndexChanged() { linkOverlay.requestPaint() }
+    function onSelectedLinkChanged() { linkOverlay.requestPaint() }
+    function onLinkingFromChanged() { linkOverlay.requestPaint() }
+  }
+
   function probeImage(name) {
     sizeProbe.pending = name
     sizeProbe.source = ""
@@ -206,7 +277,12 @@ FocusScope {
   Connections {
     target: board.theme
     function onDotColorChanged() { board.repaintGrid() }
-    function onConnectorChanged() { board.repaintLinks() }
+    function onConnectorChanged() { board.repaintLinks(true) }
+    function onConnectorAlphaChanged() { board.repaintLinks(true) }
+    function onForegroundChanged() { linkOverlay.requestPaint() }
+    function onCanvasBackgroundChanged() { linkOverlay.requestPaint() }
+    function onCornerRadiusChanged() { linkOverlay.requestPaint() }
+    function onBorderWidthChanged() { linkOverlay.requestPaint() }
     function onAccentChanged() { board.repaintLinks() }
   }
 
@@ -245,7 +321,9 @@ FocusScope {
   // What a pan asks of the board (BoardPane.panBy): the camera has moved and
   // nothing else has changed.
   function panned() {
-    if (!linkCanvas.inside || linkCanvas.paintedZoom !== board.ctl.zoom) linkCanvas.requestPaint()
+    var drawing = board.linkDrawing
+    if (!drawing || !drawing.inside || drawing.zoom !== board.ctl.zoom || board.ctl.linkingFrom >= 0)
+      board.repaintLinks(true)
   }
 
   // A pattern repeats every step, so it is never drawn again for a pan: the
@@ -302,6 +380,17 @@ FocusScope {
         }
         ctx.fillStyle = board.theme.dotColor
         var r = Math.max(1, 1.2 * board.ctl.zoom)
+        // On a single-density screen an integer-aligned unit circle
+        // covers exactly a quarter of its area in each of four pixels.
+        // Stamp those pixels directly instead of tracing 12,000 arcs
+        // at overview zoom. Keep the curves for subpixel and HiDPI dots.
+        if (r === 1 && Number.isInteger(step) && Screen.devicePixelRatio === 1) {
+          ctx.globalAlpha = Math.PI / 4
+          for (var dx = 0; dx < width; dx += step)
+            for (var dy = 0; dy < height; dy += step)
+              ctx.fillRect(dx - 1, dy - 1, 2, 2)
+          return
+        }
         for (var x = 0; x < width; x += step)
           for (var y = 0; y < height; y += step) {
             ctx.beginPath()
@@ -312,6 +401,30 @@ FocusScope {
       onWidthChanged: requestPaint()
       onHeightChanged: requestPaint()
     }
+  }
+
+  // Nodes take only the left button. A right click can reach the background
+  // through a note, or through the empty part of a diagonal line's box.
+  // Match the stroke reach of Node.qml without walking delegates on hover.
+  function overForeground(x, y) {
+    let wx = board.ctl.toWorldX(x), wy = board.ctl.toWorldY(y)
+    for (let i = foregroundNodes.count - 1; i >= 0; i--) {
+      const n = foregroundNodes.itemAt(i) as Node
+      if (!n || !n.visible || n.ipinned) continue
+      let dx = wx - n.x, dy = wy - n.y
+      if (dx < 0 || dy < 0 || dx > n.width || dy > n.height) continue
+      if (!n.isLine || Store.nearLine(n.lineEnds, n.width, n.height, dx, dy, 8 / board.ctl.zoom)) return true
+    }
+    return false
+  }
+
+  function selectConnectorAt(x, y, right) {
+    if (!board.ctl.boardLoaded || !board.ctl.links.count || board.ctl.showPinned
+        || board.ctl.linkingFrom >= 0 || board.ctl.gluingFrom >= 0 || board.ctl.finding) return false
+    var hit = board.pickConnector(x, y)
+    if (!hit || (right && board.overForeground(x, y))) return false
+    board.ctl.selectLink(hit.from, hit.to)
+    return true
   }
 
   // Background: left drag draws a marquee, right drag pans, wheel zooms,
@@ -326,11 +439,13 @@ FocusScope {
     property real lastY: 0
     property bool panning: false
     property bool additive: false
+    property int pressedOn: -1
     // A right button that never moved is a click, not a pan: the one gesture
     // that asks what can be done with what is selected.
     property bool dragged: false
 
     onPressed: function (mouse) {
+      pressedOn = board.ctl.docSerial
       lastX = mouse.x
       lastY = mouse.y
       dragged = false
@@ -344,20 +459,25 @@ FocusScope {
         marquee.toX = marquee.fromX
         marquee.toY = marquee.fromY
         marquee.dragging = true
-        if (!additive) board.ctl.selectOnly(-1)
       }
       board.focusKeys()
     }
     onReleased: function (mouse) {
       panning = false
+      if (pressedOn !== board.ctl.docSerial) { marquee.dragging = false; return }
       if (mouse.button === Qt.RightButton && !dragged) {
+        board.selectConnectorAt(mouse.x, mouse.y, true)
         board.ctl.beginSelectionActions()
         return
       }
       if (!marquee.dragging) return
       var caught = marquee.wide
       marquee.dragging = false
-      if (caught) board.ctl.markInRect(marquee.fromX, marquee.fromY, marquee.toX, marquee.toY, additive)
+      if (caught) {
+        if (!additive) board.ctl.selectOnly(-1)
+        board.ctl.markInRect(marquee.fromX, marquee.fromY, marquee.toX, marquee.toY, additive)
+      } else if (!board.selectConnectorAt(mouse.x, mouse.y, false) && !additive
+                 && board.ctl.linkingFrom < 0 && board.ctl.gluingFrom < 0) board.ctl.selectOnly(-1)
     }
     onCanceled: {
       panning = false
@@ -377,6 +497,9 @@ FocusScope {
     }
     onDoubleClicked: function (mouse) {
       if (mouse.button !== Qt.LeftButton) return
+      marquee.dragging = false
+      if (board.ctl.linkingFrom >= 0 || board.ctl.gluingFrom >= 0 || board.ctl.showPinned || board.ctl.finding) return
+      if (board.selectConnectorAt(mouse.x, mouse.y, false)) { board.ctl.beginLinkEdit(); return }
       board.ctl.addItem("note", board.ctl.toWorldX(mouse.x), board.ctl.toWorldY(mouse.y))
     }
     onWheel: function (wheel) {
@@ -395,74 +518,86 @@ FocusScope {
     ]
   }
 
-  // A pan moves the connectors' drawing while it holds every one of them
-  // whole: one coming into view would otherwise be missing from it. Where it
-  // was drawn from is kept, and it is held that far from where the camera is.
+  // Keep the normal strokes intact while browsing items or connectors.
+  // A pan moves both layers together if the entire drawing was in view.
   Item {
     anchors.fill: parent
     clip: true
-    Canvas {
-      id: linkCanvas
-      objectName: "connectors"
-      anchors.fill: parent
-      property real paintedCamX: 0
-      property real paintedCamY: 0
-      property real paintedZoom: 0
-      property bool inside: false
-      transform: Translate {
-        x: board.toPixel(board.ctl.camX - linkCanvas.paintedCamX)
-        y: board.toPixel(board.ctl.camY - linkCanvas.paintedCamY)
-      }
-      onPaint: {
-        var ctx = getContext("2d")
-        ctx.reset()
-        linkCanvas.paintedCamX = board.ctl.camX
-        linkCanvas.paintedCamY = board.ctl.camY
-        linkCanvas.paintedZoom = board.ctl.zoom
-        ctx.strokeStyle = board.theme.connector
-        ctx.fillStyle = board.theme.connector
-        ctx.lineWidth = Math.max(1, 1.5 * board.ctl.zoom)
-        ctx.lineCap = "butt"
-        ctx.lineJoin = "round"
-        ctx.globalAlpha = board.theme.connectorAlpha
-        var zoom = board.ctl.zoom, camX = board.ctl.camX, camY = board.ctl.camY
-        // Visible direction even when zoomed out, and a small gap at the border.
-        var head = Math.max(8, 9 * zoom) / zoom
-
-        var items = board.ctl.items
-        board.indexConnectors()
-        var byId = board.linkIndex
-        var selectedId = board.ctl.selectedIndex >= 0 && board.ctl.selectedIndex < items.count
-          ? items.get(board.ctl.selectedIndex).iid : -1
-        var shown = board.connectorsInView(-camX / zoom, -camY / zoom,
-          (width - camX) / zoom, (height - camY) / zoom, head, zoom, selectedId)
-        var normal = shown.normal, highlighted = shown.highlighted
-        board.paintConnectors(ctx, normal, zoom, camX, camY)
-        ctx.strokeStyle = board.theme.accent
-        ctx.fillStyle = board.theme.accent
-        ctx.globalAlpha = 0.95
-        ctx.lineWidth = Math.max(1.75, 1.8 * zoom)
-        board.paintConnectors(ctx, highlighted, zoom, camX, camY)
-
-        // While picking the far end, trail a dashed line to the selection so it
-        // is obvious what is about to be joined: edge to edge, where the
-        // connector it would make is going to run.
-        var si = byId[board.ctl.linkingFrom]
-        if (si !== undefined && board.ctl.selectedIndex >= 0 && si !== board.ctl.selectedIndex) {
-          ctx.globalAlpha = 0.9
-          ctx.setLineDash([6, 5])
-          var preview = Store.connectorGeometry(items.get(si), items.get(board.ctl.selectedIndex), head, 2 / zoom)
-          if (preview.visible) {
-            board.paintConnectors(ctx, [preview], zoom, camX, camY)
-          }
-          ctx.setLineDash([])
+    Item {
+      id: linkLayer
+      width: parent.width
+      height: parent.height
+      x: board.linkDrawing ? board.toPixel(board.ctl.camX - board.linkDrawing.camX) : 0
+      y: board.linkDrawing ? board.toPixel(board.ctl.camY - board.linkDrawing.camY) : 0
+      onWidthChanged: board.repaintLinks(true)
+      onHeightChanged: board.repaintLinks(true)
+      Canvas {
+        id: linkCanvas
+        objectName: "connectors"
+        anchors.fill: parent
+        // A single-pixel, unfiltered stroke is much cheaper on the CPU in
+        // dense views. Keep translucency at crossings and always smooth the
+        // highlighted overlay. Qt sets up antialiasing before onPaint, so
+        // handle the first frame of a newly loaded dense board here too.
+        readonly property bool dense: board.ctl.links.count > 2000
+          && (!board.linkDrawing || board.linkDrawing.total !== board.ctl.links.count
+              || board.linkDrawing.lines.length > 2000)
+        antialiasing: !dense
+        onDenseChanged: if (board.linkDrawing) requestPaint()
+        onPaint: {
+          var ctx = getContext("2d")
+          ctx.reset()
+          var drawing = board.currentLines()
+          ctx.strokeStyle = board.theme.connector
+          ctx.fillStyle = board.theme.connector
+          ctx.lineWidth = linkCanvas.dense ? 1 : Math.max(1, 1.5 * drawing.zoom)
+          ctx.lineCap = "butt"
+          ctx.lineJoin = "round"
+          ctx.globalAlpha = board.theme.connectorAlpha
+          Store.paintConnectors(ctx, drawing.lines, drawing.zoom, drawing.camX, drawing.camY)
         }
-        linkCanvas.inside = shown.inside && board.ctl.linkingFrom < 0
       }
-      onWidthChanged: requestPaint()
-      onHeightChanged: requestPaint()
+      Canvas {
+        id: linkOverlay
+        objectName: "connector-overlay"
+        anchors.fill: parent
+        visible: board.linkLabels.length > 0 || board.ctl.linkingFrom >= 0
+          || (board.ctl.links.count > 0 && (board.ctl.selectedIndex >= 0 || !!board.ctl.selectedLink))
+        onVisibleChanged: if (visible) requestPaint()
+        onPaint: {
+          // Qt also calls onPaint on a hidden canvas after requestPaint().
+          if (!linkOverlay.visible) return
+          var ctx = getContext("2d")
+          ctx.reset()
+          var drawing = board.currentLines(), details = board.linkDetails(drawing)
+          var zoom = drawing.zoom, camX = drawing.camX, camY = drawing.camY
+          ctx.strokeStyle = board.theme.accent
+          ctx.fillStyle = board.theme.accent
+          ctx.globalAlpha = 0.95
+          ctx.lineCap = "butt"
+          ctx.lineJoin = "round"
+          ctx.lineWidth = details.selected ? Math.max(2.5, 2.4 * zoom) : Math.max(1.75, 1.8 * zoom)
+          Store.paintConnectors(ctx, details.marked, zoom, camX, camY)
+          var si = board.linkIndex[board.ctl.linkingFrom], index = board.ctl.selectedIndex
+          var items = board.ctl.items
+          if (si !== undefined && index >= 0 && index < items.count && si !== index) {
+            const preview = Store.connectorGeometry(items.get(si), items.get(index), drawing.head, 2 / zoom)
+            if (preview.visible) {
+              ctx.globalAlpha = 0.9
+              ctx.setLineDash([6, 5])
+              Store.paintConnectors(ctx, [preview], zoom, camX, camY)
+              ctx.setLineDash([])
+            }
+          }
+          Store.paintConnectorLabels(ctx, details.labels, board.theme, labelMetrics.font.pixelSize)
+        }
+      }
     }
   }
+
+  // Read through the controller once for the board. Every delegate
+  // compares the typed row number when the cursor moves.
+  readonly property int cursorIndex: board.ctl.selectedIndex
 
   // Foreground items are above backgrounds and connectors.
   Item {
@@ -475,9 +610,11 @@ FocusScope {
     ]
 
     Repeater {
+      id: foregroundNodes
       model: board.ctl.items
       delegate: Node {
         ctl: board.ctl
+        cursor: index >= 0 && board.cursorIndex === index
         parent: ipinned ? backgroundWorld : foregroundWorld
         // Stacked by place on the board rather than left to the repeater: it
         // stands each item after the one before it, and cannot once that one
@@ -486,7 +623,7 @@ FocusScope {
         // The line under the cursor comes to the top while it is there: an
         // end glued to a shape has its handle on the shape, and under the
         // shape it could be neither seen nor taken.
-        z: index + (board.ctl.selectedIndex === index && Store.isLine(kind) ? Store.MAX_ITEMS : 0)
+        z: index + (cursor && isLine ? Store.MAX_ITEMS : 0)
       }
     }
   }
@@ -610,18 +747,28 @@ FocusScope {
     Accessible.name: board.ctl.t("Board %1", board.ctl.boardTitle)
     Accessible.description: keys.describeSelection()
     function describeSelection() {
+      var link = board.ctl.selectedLink
+      if (link) {
+        const from = keys.endpoint(link.from), to = keys.endpoint(link.to)
+        return link.label ? board.ctl.t("Connector from %1 to %2, labeled %3", from, to, link.label)
+                          : board.ctl.t("Connector from %1 to %2", from, to)
+      }
       var at = board.ctl.selectedIndex, count = board.ctl.items.count
       if (at < 0 || at >= count)
         return count === 0 ? board.ctl.t("Empty") : board.ctl.tn("%1 item, none selected", "%1 items, none selected", count)
       var item = board.ctl.items.get(at)
-      var kind = item.kind === "note" ? board.ctl.t("Note") : item.kind === "rect" ? board.ctl.t("Box")
-        : item.kind === "ellipse" ? board.ctl.t("Ellipse") : item.kind === "diamond" ? board.ctl.t("Diamond")
-        : item.kind === "image" ? board.ctl.t("Picture") : item.kind === "line" ? board.ctl.t("Line")
-        : item.kind === "arrow" ? board.ctl.t("Arrow") : item.kind === "double-arrow" ? board.ctl.t("Double-headed arrow")
-        : item.kind === "dashed-line" ? board.ctl.t("Dashed line") : board.ctl.t("Item")
+      var kind = Store.itemKindName(item.kind, board.ctl.tv)
       var text = item.itext.length > 200 ? item.itext.slice(0, 200) + "…" : item.itext
       return board.ctl.t("%1 %2 of %3", kind, at + 1, count) + (item.ipinned ? board.ctl.t(", in the background") : "")
         + (board.ctl.linkingFrom >= 0 || board.ctl.gluingFrom >= 0 ? board.ctl.t(", connecting") : "") + (text !== "" ? ": " + text : "")
+    }
+
+    function endpoint(id) {
+      var at = Store.indexOfId(board.ctl.items, id)
+      if (at < 0) return String(id)
+      var item = board.ctl.items.get(at)
+      return item.itext.slice(0, 48).replace(/\s+/g, " ").trim()
+        || board.ctl.t("%1 %2", Store.itemKindName(item.kind, board.ctl.tv), id)
     }
 
     // Printable keys are a table rather than a ladder of else-ifs: adding a
@@ -689,6 +836,11 @@ FocusScope {
     Keys.onReleased: function (event) { if (event.key === Qt.Key_Control) keys.ctrlHeld = false }
 
     Keys.onPressed: function (event) {
+      if (board.ctl.editingLink) {
+        board.linkEditKey(event)
+        event.accepted = true
+        return
+      }
       if (event.key === Qt.Key_Control) { keys.ctrlHeld = true; return }
       // A key without ctrl means it was let go of where this could not see.
       if ((event.modifiers & Qt.ControlModifier) === 0) keys.ctrlHeld = false
@@ -790,6 +942,7 @@ FocusScope {
         // A line has no size to pull, so it aims instead: ctrl moves the
         // head, ctrl+shift the tail.
         var rd = keys.direction(event.key, "")
+        if (rd && board.ctl.selectedLink) { event.accepted = true; return }
         if (rd && board.ctl.lineInHand() >= 0) board.ctl.moveLineEnd(shift ? 0 : 1, rd[0], rd[1])
         else if (rd) board.ctl.resizeSelected(rd[0], rd[1])
         else if (event.key === Qt.Key_R) board.ctl.redo()
@@ -812,7 +965,7 @@ FocusScope {
       // carry the selected item along with them.
       var d = keys.direction(event.key, event.text)
       if (d) {
-        board.ctl.move(d[0], d[1], shift)
+        if (!shift || !board.ctl.selectedLink) board.ctl.move(d[0], d[1], shift)
         event.accepted = true
         return
       }
@@ -897,9 +1050,9 @@ FocusScope {
     anchors { top: parent.top; left: parent.left; right: parent.right; margins: board.theme.sp(16) }
     height: implicitHeight
     visible: !board.ctl.browsing && !board.ctl.helpVisible
-    lineWidth: findLine.visible ? findLine.implicitWidth : hintLine.visible ? hintLine.natural
+    lineWidth: linkLine.visible ? linkLine.implicitWidth : findLine.visible ? findLine.implicitWidth : hintLine.visible ? hintLine.natural
       : status.visible ? status.implicitWidth : 0
-    lineHeight: findLine.visible ? findLine.height : hintLine.visible ? hintLine.height
+    lineHeight: linkLine.visible ? linkLine.height : findLine.visible ? findLine.height : hintLine.visible ? hintLine.height
       : status.visible ? status.height : 0
   }
 
@@ -1026,6 +1179,145 @@ FocusScope {
     event.accepted = true
   }
 
+  function linkEditKey(event) {
+    if (event.key === Qt.Key_Escape) board.ctl.cancelLinkEdit()
+    else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) board.ctl.commitLinkEdit(linkField.text)
+    else return
+    event.accepted = true
+  }
+
+  // An outside press abandons the draft, then goes to the item or button
+  // under the pointer. Leave the middle button for panning, as note editing
+  // does. The two buttons in the editor work without a keyboard.
+  MouseArea {
+    anchors.fill: parent
+    enabled: linkLine.visible
+    acceptedButtons: Qt.LeftButton | Qt.RightButton
+    onPressed: function (mouse) {
+      if (!linkLine.contains(linkLine.mapFromItem(board, mouse.x, mouse.y))) board.ctl.cancelLinkEdit()
+      mouse.accepted = false
+    }
+  }
+
+  // The editor always has a home in the header, even when the line itself
+  // is offscreen, behind another item, or shorter than the label.
+  Item {
+    id: linkLine
+    visible: status.tier === "linkEdit"
+    x: toolbar.x + toolbar.lineX
+    y: toolbar.y + toolbar.lineY
+    implicitWidth: Kit.Style.space(390)
+    width: toolbar.lineSpan
+    height: labelActions.height + (labelNotice.visible ? labelNotice.height + Kit.Style.spacing.xs : 0)
+    Text {
+      id: prompt
+      anchors.verticalCenter: labelActions.verticalCenter
+      color: Kit.Color.bar.text
+      font.family: Kit.Style.font.family
+      font.pixelSize: Kit.Style.font.body
+      textFormat: Text.PlainText
+      text: board.ctl.t("Label")
+      visible: linkLine.width > implicitWidth + labelActions.width + Kit.Style.space(96)
+    }
+    Rectangle {
+      anchors.left: parent.left
+      anchors.leftMargin: prompt.visible ? prompt.width + Kit.Style.spacing.sm : 0
+      anchors.right: labelActions.left
+      anchors.rightMargin: Kit.Style.spacing.xs
+      height: labelActions.height
+      radius: Kit.Style.cornerRadius
+      color: Kit.Color.menu.background
+      border.color: Kit.Color.accent
+      border.width: Kit.Style.normalBorderWidth
+      Item {
+        anchors { left: parent.left; right: parent.right; margins: Kit.Style.spacing.sm; verticalCenter: parent.verticalCenter }
+        height: linkField.implicitHeight
+        clip: true
+        Text {
+          textFormat: Text.PlainText
+          anchors.verticalCenter: parent.verticalCenter
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.leftMargin: linkField.cursorRectangle.x + linkField.cursorRectangle.width + board.theme.sp(4)
+          elide: Text.ElideRight
+          visible: linkField.text === ""
+          text: board.ctl.t("Connector label")
+          color: Kit.Color.textFaint
+          font.family: Kit.Style.font.family
+          font.pixelSize: Kit.Style.font.body
+        }
+        LineField {
+          id: linkField
+          objectName: "connector-label"
+          color: Kit.Color.menu.text
+          selectionColor: Kit.Color.accent
+          selectedTextColor: Kit.Color.menu.background
+          font.family: Kit.Style.font.family
+          font.pixelSize: Kit.Style.font.body
+          maximumLength: Store.MAX_LINK_LABEL_LENGTH
+          Accessible.role: Accessible.EditableText
+          Accessible.name: board.ctl.t("Connector label")
+          Accessible.description: board.ctl.t("Enter to save, Esc to cancel")
+          takesPaste: board.ctl.editingLink && board.ctl.active && board.ctl.canEdit
+          onPasteRequested: board.ctl.pasteInto(linkField)
+          onKeyPressed: function (event) { board.linkEditKey(event) }
+          readonly property bool wanted: board.ctl.editingLink
+          onWantedChanged: {
+            if (!wanted) {
+              if (activeFocus && board.ctl.active) board.ctl.focusKeys()
+              text = ""
+              return
+            }
+            text = board.ctl.selectedLink ? board.ctl.selectedLink.label : ""
+            forceActiveFocus()
+            selectAll()
+          }
+          onActiveFocusChanged: if (!activeFocus && wanted) board.ctl.cancelLinkEdit()
+        }
+      }
+    }
+    Row {
+      id: labelActions
+      anchors.right: parent.right
+      spacing: Kit.Style.spacing.xxs
+      O.PanelActionButton {
+        objectName: "save-label"
+        iconText: "\uf00c"
+        foreground: Kit.Color.bar.text
+        hoverColor: Kit.Color.accent
+        tooltipText: board.ctl.t("Save label (Enter)")
+        Accessible.role: Accessible.Button
+        Accessible.name: tooltipText
+        Accessible.onPressAction: board.ctl.commitLinkEdit(linkField.text)
+        onClicked: board.ctl.commitLinkEdit(linkField.text)
+      }
+      O.PanelActionButton {
+        objectName: "cancel-label"
+        iconText: "\uf00d"
+        foreground: Kit.Color.bar.text
+        hoverColor: Kit.Color.urgent
+        tooltipText: board.ctl.t("Cancel (Esc)")
+        Accessible.role: Accessible.Button
+        Accessible.name: tooltipText
+        Accessible.onPressAction: board.ctl.cancelLinkEdit()
+        onClicked: board.ctl.cancelLinkEdit()
+      }
+    }
+    Text {
+      id: labelNotice
+      anchors.top: labelActions.bottom
+      anchors.topMargin: Kit.Style.spacing.xs
+      width: linkLine.width
+      visible: text !== ""
+      elide: Text.ElideRight
+      textFormat: Text.PlainText
+      text: board.ctl.failureText
+      color: Kit.Color.urgent
+      font.family: Kit.Style.font.family
+      font.pixelSize: Kit.Style.font.bodySmall
+    }
+  }
+
   // The find query, in the status line's place while it is being typed. A
   // drawn cursor after a string that only ever grew at the end could not be
   // moved through, selected, pasted into, or composed in a language that needs
@@ -1139,7 +1431,7 @@ FocusScope {
     opacity: 0.85
     font.family: Kit.Style.font.family
     font.pixelSize: Kit.Style.font.body
-    visible: status.tier !== "none" && status.tier !== "hints"
+    visible: status.tier !== "none" && status.tier !== "hints" && status.tier !== "linkEdit"
     // Markup, so a key can be a different colour from the word it sits in.
     // Everything reaching this line from a board file, a file name or the
     // keyboard is escaped on the way: this is the one place on the board that
@@ -1180,6 +1472,10 @@ FocusScope {
       ? Store.escapeMarkup(board.ctl.t("backgrounds")) + " · " + Store.hintLine(Store.PINNED_HINTS, board.ctl.accentMarkup, null, board.ctl.tv)
       : status.tier === "editing"
       ? Store.hintMarkup("esc", board.ctl.t("done typing"), board.ctl.accentMarkup)
+      : status.tier === "link"
+      ? (board.ctl.canEdit ? Store.hintMarkup("enter", board.ctl.t("edit label"), board.ctl.accentMarkup) + " · " : "")
+        + Store.hintMarkup(".", board.ctl.t("connector actions"), board.ctl.accentMarkup) + " · "
+        + Store.hintMarkup("esc", board.ctl.t("back to item"), board.ctl.accentMarkup)
       // While the far end is being chosen, the line says what x will do to
       // this pair rather than what x is for: connect them, turn the one that
       // is already there round, or take it away. The controller works that out

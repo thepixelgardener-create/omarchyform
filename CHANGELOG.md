@@ -3,6 +3,83 @@
 Notable changes, newest first. Board file versions are noted where they moved,
 since older boards are migrated on load rather than rejected.
 
+## 0.7.0 — 2026-12-13
+
+### Added
+
+- Select a straight connector by clicking its line, head or label, or open
+  **Connections…** on either item. Use `.` or right-click to reverse or remove
+  one arrow. `Delete` keeps both items.
+- Double-click an arrow or press `Enter` to edit its label. Labels follow the
+  items, survive undo and duplication, and appear in PNGs and portable copies.
+  The CLI accepts `setLinkLabel` and shows labels in `inspect --full`.
+- A board with a nonempty connector label saves as format 9. Omarchyform 0.6
+  opens it read-only. Clearing the last label restores the earlier format the
+  remaining drawing needs.
+
+### Changed
+
+- Large boards open faster. Long offscreen notes wait until they enter
+  view to lay out text. Dense diagrams skip covered labels and reuse text
+  widths, and an unchanged board can reload without writing out the old
+  contents again for comparison.
+- Selecting a connector redraws the highlights and labels independently of
+  the underlying lines. In dense views, thin base strokes keep crossings
+  visible at the cost of less smooth diagonals. Overlapping labels give
+  priority to the selection. Undo history is shorter on very dense boards.
+- Portable exports enforce the same limits imports accept (at most 128
+  pictures, 40 megapixels and 32 MiB of repeated image data, and 32 MiB total
+  serialized JSON). Foreign imports parse once, skip unreferenced embedded
+  pictures, and remove pictures landed during an aborted attempt. `BoardImage`
+  releases its offscreen scene when export finishes, fails or times out, and
+  native helper calls run through `BoardProcess.qml` so launch failures report
+  exit 127 rather than leaving an operation busy.
+
+### Fixed
+
+- Double-clicking an image or pressing the edit key on it leaves the image
+  available to drag.
+- Reloading a board cancels a pending `x` gesture. Pressing `x` after a
+  reload starts a new connection, even if the file reused the old item IDs.
+- Clipboard feedback stays with the pane that requested the copy when focus
+  moves before the clipboard answers.
+- A save, or going back to an earlier version, no longer copies more than a
+  board's worth of the file it replaces, and never waits on something that
+  is not a plain file. The board is opened once under its lock, without
+  blocking or following a link, and its revision, its earlier version and its
+  backup are all read from that one opening. A FIFO, socket or folder where
+  the board should be is refused before anything is read or replaced, and
+  opens read-only, as a link does. A file there larger than 32 MB is
+  written over without a copy of it in backups, as it already was not kept
+  among the earlier versions: it is the version on disk the board refused to
+  open as too large, which **Replace the version on disk** chose to replace.
+  Before, a FIFO there held the save and the board's lock indefinitely, and a
+  large file was copied into backups whole.
+- Watcher reloads and stale-save checks read through a single non-blocking
+  `peek` returning both revision and bytes, retaining the prior expected
+  revision until disk contents are verified, preserving edits on helper
+  failure, blocking saves across queued reconciliations, draining queued
+  switches on no-op reconciliation, clearing stale pending restores, ignoring
+  stale completed `persistence.contents` across double restores, allowing
+  `ctrl+s` retries after deliberate last-item deletion, and keeping version
+  history when recreating an externally deleted open board.
+- Active pointer gestures settle and flush accepted edits before board
+  switching, pane closing or version restore. Delayed split-pane switches join
+  an existing document instead of duplicating it, closing an importing pane no
+  longer binds a hidden pane or orphans a document, conflict-copy completion
+  preserves intervening edits, reloads clear stale `editIndex`, and canvas
+  paste stays with the pane that asked for it.
+- Export confinement checks resolved private subdirectories (`boards`,
+  `backups`, `trash`, `images`, `locks`, `versions`), `publish` clears stale
+  versions under reused names and treats post-publish staging unlink errors as
+  best-effort, version retention handles `OverflowError`/invalid timestamps and
+  caps listings at 200, image-name lookups are prototype-safe, `bundleimages`
+  bounds bytes actually read, `clipcopyimage` validates targets, `bin/omarchyform`
+  parses flags in one pass (rejecting flag/value confusion and empty
+  `--out`/`--colors`) and bounds `render` reads with an end-to-end 120-second
+  deadline, and `desktop/install.sh` validates canonical positive version
+  markers.
+
 ## 0.6.0 — 2026-11-22
 
 ### Added

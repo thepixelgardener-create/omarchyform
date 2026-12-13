@@ -72,7 +72,7 @@ TestCase {
 
   function settle() {
     var before = test.paints
-    surface.repaintLinks()
+    surface.repaintLinks(true)
     tryVerify(function () { return test.paints > before }, 300000)
     wait(200)
   }
@@ -82,22 +82,26 @@ TestCase {
     return { median: Math.round(sorted[Math.floor(sorted.length / 2)]), worst: Math.round(sorted[sorted.length - 1]) }
   }
 
-  function measure(count, step) {
-    var frame = [], raster = []
+  // The forced pan is the original benchmark. A real pan may reuse both
+  // layers, and selection need only paint the accent and caption layer.
+  function measure(count, step, retained) {
+    var frame = [], raster = [], paints = test.paints
     for (var i = 0; i < count; i++) {
       var from = test.frames.length, before = test.paints
       step(i)
-      surface.repaintLinks()
-      tryVerify(function () { return test.paints > before }, 300000)
+      if (!retained) {
+        surface.repaintLinks(true)
+        tryVerify(function () { return test.paints > before }, 300000)
+      }
       var drawn = test.frames.length
-      tryVerify(function () { return test.frames.length > drawn }, 300000)
-      raster.push(test.painted - test.scriptDone)
+      tryVerify(function () { return test.frames.length > drawn + (retained ? 1 : 0) }, 300000)
+      raster.push(test.paints === before ? 0 : test.painted - test.scriptDone)
       frame.push(Math.max.apply(null, test.frames.slice(from)))
     }
-    return { frame: summary(frame), raster: summary(raster) }
+    return { frame: summary(frame), raster: summary(raster), paints: test.paints - paints }
   }
 
-  // Board.qml's onPaint, in two halves, through the board's own functions:
+  // Board.qml's onPaint, through the board's own functions:
   // the walk up to the paths, then the paths, handed to a canvas that is
   // never drawn.
   function script() {
@@ -113,10 +117,13 @@ TestCase {
     var walked = Date.now()
     var ctx = scratch.getContext("2d")
     ctx.reset()
-    surface.paintConnectors(ctx, shown, zoom, camX, camY)
+    Store.paintConnectors(ctx, shown, zoom, camX, camY)
     var built = Date.now()
+    var labels = surface.linkDetails({ lines: shown, zoom: zoom, camX: camX, camY: camY }).labels
+    var laidOut = Date.now()
     ctx.reset()
-    return { geometry: walked - started, paths: built - walked, shown: shown.length }
+    return { geometry: walked - started, paths: built - walked, shown: shown.length,
+      layout: laidOut - built, labels: labels.length }
   }
 
   // Frames with nothing asked of them: what this renderer takes to draw a
@@ -131,9 +138,28 @@ TestCase {
     var out = {}
     out.idle = test.idle(count)
     out.script = test.script()
+    var lines = surface.currentLines().lines
+    var hit = [], miss = []
+    for (var i = 0; i < count; i++) {
+      var g = lines[i % lines.length]
+      var x = (g.fromX + g.toX) / 2 * ctl.zoom + ctl.camX
+      var y = (g.fromY + g.toY) / 2 * ctl.zoom + ctl.camY
+      var started = Date.now()
+      var result = surface.pickConnector(x, y)
+      hit.push(Date.now() - started)
+      verify(result !== null, "hit a visible connector")
+      started = Date.now()
+      result = surface.pickConnector(0, 0)
+      miss.push(Date.now() - started)
+      compare(result, null, "the empty top margin")
+    }
+    out.hit = test.summary(hit)
+    out.miss = test.summary(miss)
+    wait(100)
     out.pan = test.measure(count, function (i) { ctl.camX += i % 2 ? -15 : 15 })
+    out.panned = test.measure(count, function (i) { ctl.camX += i % 2 ? -15 : 15; surface.panned() }, true)
     out.zoom = test.measure(count, function (i) { ctl.zoomAt(test.width / 2, test.height / 2, i % 2 ? 1 / 1.1 : 1.1) })
-    out.select = test.measure(count, function (i) { ctl.selectedIndex = i % ctl.items.count })
+    out.select = test.measure(count, function (i) { ctl.selectedIndex = i % ctl.items.count }, true)
     ctl.selectedIndex = -1
     // The first item: in view near, and in max-links the end of 200 connectors.
     out.drag = test.measure(count, function (i) { ctl.items.setProperty(0, "ix", ctl.items.get(0).ix + (i % 2 ? -12 : 12)) })

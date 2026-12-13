@@ -112,7 +112,7 @@ TestCase {
         // it in as its own drag would, with the button really held.
         mouseMove(test, x, y, 5, Qt.LeftButton)
         var local = body.mapFromItem(test, x, y)
-        body.drag(local.x, local.y, true)
+        body.dragItem(local.x, local.y, true)
       } else mouseMove(test, x, y, 5, Qt.LeftButton, modifiers)
     }
     if (during) during()

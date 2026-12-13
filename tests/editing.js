@@ -183,10 +183,11 @@ const plain = (n) => JSON.stringify({ kind: 'omarchyform.board', version: 5, nex
   // newer version there keeps the board read-only, with or without a version
   // in front, and nothing asked of it writes over it; the canvas after it is
   // what opens.
+  const future = require('../bin/store').loadStore().FORMAT_VERSION + 1
   for (const front of ['versioned', 'unversioned']) {
     const board = JSON.parse(plain(2))
     if (front === 'unversioned') delete board.version
-    const c = opened(JSON.stringify(board, null, 2).slice(0, -2) + ',\n  "history": ' + history + ', "version": 9\n}\n')
+    const c = opened(JSON.stringify(board, null, 2).slice(0, -2) + ',\n  "history": ' + history + ', "version": ' + future + '\n}\n')
     assert.equal(c.root.canEdit, false, front + ': a newer version after the history is read-only')
     assert.equal(c.root.boardState, 'Read only')
     c.root.addItem('note', 0, 0)
@@ -201,6 +202,37 @@ const plain = (n) => JSON.stringify({ kind: 'omarchyform.board', version: 5, nex
   assert.deepEqual([later.items.count, later.items.get(0).itext, later.doc.nextId], [1, 'after', 12],
     'the items after the history are the ones that open')
   console.log('ok — editing: a key after an old history counts, on any line')
+}
+
+{
+  const labeled = label => JSON.stringify({ version: 9, nextId: 3, items: [note(1, 0), note(2, 400)],
+    links: [{ from: 1, to: 2, label }] })
+  const c = opened(labeled('yes'))
+  c.root.selectOnly(0)
+  c.root.toggleLinking()
+  assert.equal(c.root.linkingFrom, 1)
+  c.session.diskText = labeled('approved')
+  c.session.externalWrite()
+  c.root.selectOnly(1)
+  c.root.toggleLinking()
+  assert.equal(c.root.linkingFrom, 2, 'the first x after reload starts a fresh gesture')
+  assert.equal(c.writes.length, 0, 'a stale gesture cannot delete the replacement connector')
+  c.root.back()
+  assert.equal(c.links.get(0).llabel, 'approved', 'the replacement label is read from disk')
+  c.root.addLink(2, 1)
+  c.land()
+  assert.equal(written(c).version, 9)
+  assert.deepEqual(written(c).links, [{ from: 2, to: 1, label: 'approved' }])
+  c.root.addLink(2, 1)
+  c.land()
+  assert.equal(written(c).version, 5, 'removing the last label restores the plain format')
+  c.root.undo()
+  c.land()
+  assert.deepEqual(written(c).links, [{ from: 2, to: 1, label: 'approved' }])
+  const damaged = opened(labeled(' '.repeat(65)))
+  assert.equal(damaged.root.canEdit, false)
+  damaged.doc.save(true)
+  assert.equal(damaged.writes.length, 0)
 }
 
 {
@@ -373,6 +405,26 @@ const plain = (n) => JSON.stringify({ kind: 'omarchyform.board', version: 5, nex
 }
 
 {
+  // A large file yields before the first row, even when the board is
+  // small enough to fit in a single model slice.
+  const c = controller()
+  const large = plain(1) + ' '.repeat(1024 * 1024)
+  c.session.loadBoard(large, false)
+  assert.ok(c.doc.opening && !c.doc.canEdit && c.items.count === 0)
+  c.doc.save(true)
+  assert.equal(c.writes.length, 0)
+  c.session.loadBoard(plain(2), false)
+  c.session.fillMore()
+  assert.equal(c.items.count, 2, 'delayed work never lands on the replacement')
+  c.session.loadBoard(large, false)
+  assert.equal(c.doc.openedShare, 0, 'a deferred load starts at zero even after another board finished')
+  c.session.fillMore()
+  assert.equal(c.items.count, 1)
+  assert.ok(c.doc.canEdit && !c.doc.opening)
+  assert.equal(c.session.loadedText, large)
+}
+
+{
   // A write to the file while the board is still opening is asked about once
   // it is in: what went in was read before it. Without that the board showed
   // the old version, said nothing, and only a save found out.
@@ -406,6 +458,8 @@ const plain = (n) => JSON.stringify({ kind: 'omarchyform.board', version: 5, nex
   // opening it took 1.2 to 1.8 (tests/hostile.js, through a session).
   const c = opened(plain(2))
   const other = plain(3)
+  const snapshots = [], fileText = c.doc.fileText
+  c.doc.fileText = () => { snapshots.push(c.items.count); return fileText() }
   const parse = JSON.parse
   let parsed = 0
   JSON.parse = function (text, reviver) { if (text === other) parsed++; return parse.call(JSON, text, reviver) }
@@ -416,6 +470,18 @@ const plain = (n) => JSON.stringify({ kind: 'omarchyform.board', version: 5, nex
   assert.equal(c.items.count, 3, 'the version on disk is in')
   assert.match(c.root.statusText, /reloaded/)
   assert.equal(parsed, 1, 'its text parsed once, not ' + parsed + ' times')
+  assert.deepEqual(snapshots, [3], 'only the replacement board needs a new baseline')
+
+  const changed = opened(plain(2))
+  const accept = changed.session.acceptDisk
+  changed.session.acceptDisk = (...args) => {
+    changed.items.setProperty(0, 'itext', 'edited during the read')
+    accept(...args)
+  }
+  changed.session.diskText = other
+  changed.session.externalWrite()
+  assert.ok(changed.session.conflict, 'a late reply still checks for unsaved edits')
+  assert.equal(changed.items.get(0).itext, 'edited during the read')
 
   // Read once, and still held to all that opening holds a board to.
   const d = opened(plain(2))

@@ -130,6 +130,16 @@ TestCase {
       if (saved !== "") test.open(saved, steps)
       surface.repaintLinks()
     })
+    if (row.tag === "label-neighbors") {
+      var started = Date.now()
+      var rows = Store.connectionChoices(ctl.items, ctl.links, Store.MAX_ID)
+      compare(rows.length, 4999)
+      var last = Store.filterConnections(rows, "NEIGHBOR 4998")
+      compare(last.length, 1)
+      compare(last[0].to, Store.MAX_ID - 4999)
+      compare(last[0].literal, true)
+      steps.connections = Date.now() - started
+    }
     console.log("HOSTILE " + JSON.stringify({ name: row.tag, opens: data !== null, items: ctl.items.count,
       links: ctl.links.count, editable: editable, open: opened, whole: whole, again: again, steps: steps }))
     compare(data !== null, row.opens, "opens as tests/hostile-fixtures.js says it does")

@@ -59,10 +59,14 @@ const boards = [
       }
     return board(items, links)
   } },
-  // Every pair of 201 notes packed on one screen, as tests/hostile-fixtures.js
-  // has it: the limit, all of it in view at once.
-  { name: 'max-links', text: () => require('./hostile-fixtures').fixtures.find(f => f.name === 'max-links').text() }
+  ...require('./hostile-fixtures').fixtures.filter(f => f.name.startsWith('ordinary-') || f.name.startsWith('max-links'))
 ]
+boards.push({ name: 'mesh-20000-labeled', text: () => {
+  const mesh = JSON.parse(boards.find(f => f.name === 'mesh-20000').text())
+  mesh.version = S.FORMAT_VERSION
+  for (const link of mesh.links) link.label = link.from % 2 ? 'yes' : 'no'
+  return JSON.stringify(mesh)
+} })
 
 const args = process.argv.slice(2)
 const json = args.includes('--json')
@@ -144,11 +148,12 @@ for (const fixture of plan) {
   console.log(`${r.name}: ${r.items} items, ${r.links} connectors`)
   for (const [label, view] of [['100%', r.near], ['20%', r.far]]) {
     const s = view.script
-    console.log(`  at ${label}, ${s.shown} shown: geometry ${s.geometry}, paths ${s.paths}, idle frame ${view.idle.median}`)
+    console.log(`  at ${label}, ${s.shown} shown: geometry ${s.geometry}, paths ${s.paths}, ${s.labels} labels laid out in ${s.layout}, idle frame ${view.idle.median}`)
+    console.log(`    picks, median/worst: hit ${view.hit.median}/${view.hit.worst}, miss ${view.miss.median}/${view.miss.worst}`)
     console.log('    phase   frame        raster')
-    for (const phase of ['pan', 'zoom', 'select', 'drag']) {
+    for (const phase of ['pan', 'panned', 'zoom', 'select', 'drag']) {
       const cell = v => `${v.median}/${v.worst}`.padEnd(13)
-      console.log(`    ${phase.padEnd(8)}${cell(view[phase].frame)}${cell(view[phase].raster)}`)
+      console.log(`    ${phase.padEnd(8)}${cell(view[phase].frame)}${cell(view[phase].raster)} ${view[phase].paints} base paints`)
     }
   }
 }

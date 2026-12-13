@@ -42,8 +42,6 @@ TestCase {
       property bool isLight: false
       property color dotColor: "#202020"
       property int fontHeading: 16
-      readonly property var markupColors: ({ foreground: "#cccccc", accent: "#00ffff",
-                                             urgent: "#ff5555", muted: "#888888" })
       function sp(n) { return n }
       function tintFill(tint, strong, under) { return "#333333" }
       function tintBorder(tint, strong) { return "#999999" }
@@ -85,6 +83,7 @@ TestCase {
     ctl.sceneTheme.chosen = null
     ctl.sceneTheme.shade = "Theme"
     picture.exportColors = "theme"
+    picture.crop = []
     test.told = 0
     picture.quietMs = 1000
     picture.patienceMs = 15000
@@ -121,12 +120,44 @@ TestCase {
     verify(empty.r > 0.9, "a line has no box fill")
   }
 
+  function test_labelFramesBothEnds_data() {
+    return ["theme", "light", "dark", "mono"].map(function (name) { return { tag: name, palette: name } })
+  }
+  function test_labelFramesBothEnds(row) {
+    Store.fillItems(itemModel, [
+      {id: 1, kind: "rect", x: 0, y: 0, w: 80, h: 60, text: ""},
+      {id: 2, kind: "rect", x: 0, y: 200, w: 80, h: 60, text: ""},
+      {id: 3, kind: "rect", x: 2000, y: 2000, w: 80, h: 60, text: "", pinned: true}
+    ])
+    Store.fillLinks(linkModel, itemModel, [
+      {from: 1, to: 2, label: "ready for publishing"}, {from: 1, to: 3, label: "exclude me"}
+    ])
+    picture.exportColors = row.palette
+    picture.crop = [0, 1]
+    var fileName = "caption-" + row.palette + ".png"
+    picture.save(test.file(fileName))
+    tryVerify(function () { return test.outcome !== null }, 15000)
+    verify(test.outcome.success)
+    readBack.source = Qt.resolvedUrl("generated/" + fileName)
+    compare(readBack.status, Image.Ready)
+    var shot = grabImage(readBack)
+    verify(shot.width > 144 && shot.width < 500, "framed around the label and its two items only")
+    compare(shot.height, 324)
+    var ink = 0
+    for (var x = 32; x < shot.width / 2 - 10; x++)
+      for (var y = 152; y < 172; y++) if (shot.pixel(x, y) !== shot.pixel(5, 5)) ink++
+    verify(ink > 20, "label letters in the saved PNG")
+  }
+
   function test_everyPictureIsInTheFile() {
     test.board()
     picture.save(test.file("export.png"))
     tryVerify(function () { return test.outcome !== null }, 15000, "the export finishes")
     verify(test.outcome.success, "the export succeeds: " + test.outcome.reason)
     compare(test.outcome.pending, 0, "no picture was still loading when the export was taken")
+    compare(picture.strokes.length, 0, "exported strokes released after completion")
+    compare(picture.captions.length, 0, "exported captions released after completion")
+    compare(picture.area, null, "export scene bounds cleared after completion")
 
     readBack.source = Qt.resolvedUrl("generated/export.png")
     compare(readBack.status, Image.Ready)

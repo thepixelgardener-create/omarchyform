@@ -12,7 +12,7 @@
 // The CLI normally succeeds without warnings. `cliWarning` names an expected
 // canvas-limit warning (validate can still inspect that board); `cliError`
 // names a refusal from its loader, with exit status 1. `ordinary` marks the
-// two boards at no limit at all, there to be held to the targets for a board
+// boards at no limit at all, there to be held to the targets for a board
 // in ordinary use (docs/performance.md#targets--2026-10-26).
 const S = require('../bin/store').loadStore()
 
@@ -39,7 +39,7 @@ const grid = (count, gap, make) => Array.from({ length: count }, (_, i) =>
 // shape every fifth item, each item joined to the one before it and every
 // tenth to the one ten back. The showcase board is 11 items, its notes 12 to
 // 137 characters.
-const ordinary = count => {
+const ordinary = (count, labeled = false) => {
   const words = 'ship the first draft before review, then ask what is missing and why it matters'.split(' ')
   const items = Array.from({ length: count }, (_, i) => {
     const text = Array.from({ length: 2 + (i * 7) % 30 }, (_, w) => words[(i + w) % words.length]).join(' ')
@@ -49,7 +49,24 @@ const ordinary = count => {
   const links = []
   for (let i = 2; i <= count; i++) links.push({ from: i - 1, to: i })
   for (let i = 11; i <= count; i += 10) links.push({ from: i - 10, to: i })
-  return board(items, links)
+  if (labeled) links.forEach((link, i) => { link.label = i % 2 ? 'yes' : 'no' })
+  return board(items, links, labeled ? { version: 9 } : {})
+}
+
+// 201 items have 20,100 pairs. At the label limit, the first 20,000
+// carry exactly 1,280,000 bytes. Change one character to add one byte.
+const dense = (labeled, over = false) => {
+  const items = Array.from({ length: 201 }, (_, i) => note(i + 1, (i % 15) * 60, Math.floor(i / 15) * 60, ''))
+  const links = []
+  for (let a = 1; a <= 201 && links.length < S.MAX_LINKS; a++) {
+    for (let b = a + 1; b <= 201 && links.length < S.MAX_LINKS; b++) {
+      const link = { from: a, to: b }
+      if (labeled) link.label = (a + '-' + b).padEnd(S.MAX_LINK_LABEL_LENGTH, 'x')
+      links.push(link)
+    }
+  }
+  if (over) links.at(-1).label = 'é' + links.at(-1).label.slice(1)
+  return board(items, links, labeled ? { version: 9 } : {})
 }
 
 const fixtures = [
@@ -62,6 +79,8 @@ const fixtures = [
   // At no limit: what the targets for a board in ordinary use are held to.
   { name: 'ordinary-50', opens: true, ordinary: true, text: () => ordinary(50) },
   { name: 'ordinary-500', opens: true, ordinary: true, text: () => ordinary(500) },
+  { name: 'ordinary-50-labeled', opens: true, ordinary: true, text: () => ordinary(50, true) },
+  { name: 'ordinary-500-labeled', opens: true, ordinary: true, text: () => ordinary(500, true) },
 
   // How many: every item on screen at once, then the most connectors.
   { name: 'max-items-stacked', opens: true,
@@ -71,15 +90,25 @@ const fixtures = [
   { name: 'max-items-shapes', opens: true,
     text: () => board(grid(S.MAX_ITEMS, 240, (id, x, y) => note(id, x, y, '',
       { kind: S.KINDS[id % 4], texture: S.TEXTURES[id % 5] })), [], { version: 7 }) },
-  { name: 'max-links', opens: true,
-    text: () => {
-      // 201 items have 20,100 pairs; the first 20,000 of them, all on screen.
-      const items = Array.from({ length: 201 }, (_, i) => note(i + 1, (i % 15) * 60, Math.floor(i / 15) * 60, ''))
-      const links = []
-      for (let a = 1; a <= 201 && links.length < S.MAX_LINKS; a++)
-        for (let b = a + 1; b <= 201 && links.length < S.MAX_LINKS; b++) links.push({ from: a, to: b })
-      return board(items, links)
-    } },
+  { name: 'max-links', opens: true, text: () => dense(false) },
+  { name: 'max-links-labeled', opens: true, text: () => dense(true) },
+  { name: 'one-past-label-bytes', opens: false, cliWarning: S.TOO_MANY_LABEL_BYTES, text: () => dense(true, true) },
+  { name: 'one-past-label-length', opens: false, cliWarning: S.TOO_LONG_LINK_LABEL,
+    text: () => board([note(1, 0, 0, ''), note(2, 400, 0, '')],
+      [{ from: 1, to: 2, label: 'x' + ' '.repeat(S.MAX_LINK_LABEL_LENGTH) }], { version: 9 }) },
+  { name: 'malformed-label', opens: false, cliError: 'is not a board this understands',
+    text: () => board([note(1, 0, 0, ''), note(2, 400, 0, '')],
+      [{ from: 1, to: 2, label: { toString: [null] } }], { version: 9 }) },
+  { name: 'label-text', opens: true, text: () => {
+    const labels = ['<img src="file:///absent">', 'e' + '\u0301'.repeat(63), '👩‍🚀'.repeat(12), '\u05d0a\u202e\u0628\u200d'.repeat(12),
+      '\\"[,'.repeat(16), 'x\r\n\t\u2028\u2029y', '💡'.repeat(32)]
+    const items = [note(S.MAX_ID, 0, 0, ''), ...labels.map((_, i) => note(i + 1, 700, i * 230, ''))]
+    return board(items, labels.map((label, i) => ({ from: S.MAX_ID, to: i + 1, label })), { version: 9 })
+  } },
+  { name: 'label-neighbors', opens: true, text: () => board(
+    Array.from({ length: S.MAX_ITEMS }, (_, i) => note(S.MAX_ID - i, (i % 71) * 240, Math.floor(i / 71) * 240, '')),
+    Array.from({ length: S.MAX_ITEMS - 1 }, (_, i) => ({ from: S.MAX_ID, to: S.MAX_ID - i - 1,
+      label: 'neighbor ' + i })), { version: 9 }) },
   { name: 'one-past-items', opens: false, cliWarning: 'has more than 5,000 items',
     text: () => board(Array.from({ length: S.MAX_ITEMS + 1 }, (_, i) => note(i + 1, 0, 0, ''))) },
   { name: 'one-past-links', opens: false, cliWarning: 'has more than 20,000 connectors',
@@ -137,8 +166,8 @@ const fixtures = [
       Array.from({ length: 68000 }, (_, i) => ({ op: 'add', id: S.MAX_ID - i, items: [note(S.MAX_ID - i, 0, 0, 'h'.repeat(300))] })) } }) },
   { name: 'pictures-missing', opens: true,
     text: () => board(grid(S.MAX_ITEMS, 240, (id, x, y) => ({ id, kind: 'image', x, y, w: 200, h: 200, src: 'p' + id + '.png' }))) },
-  { name: 'future-version', opens: false, cliError: 'is format 9, newer than this understands',
-    text: () => board([note(1, 0, 0, 'x')], [], { version: 9 }) },
+  { name: 'future-version', opens: false, cliError: 'is format ' + (S.FORMAT_VERSION + 1) + ', newer than this understands',
+    text: () => board([note(1, 0, 0, 'x')], [], { version: S.FORMAT_VERSION + 1 }) },
   { name: 'not-a-board', opens: false, cliError: 'is not a board this understands',
     text: () => '['.repeat(1024) + ']'.repeat(1024) }
 ]

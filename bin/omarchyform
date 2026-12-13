@@ -99,23 +99,33 @@ process.on("uncaughtException", error => {
 // text may begin with anything.
 function valueAfter(args, at, message, isPath) {
   const value = args[at + 1]
-  if (value === undefined || (isPath && value.startsWith("--"))) die(message)
+  if (value === undefined || (isPath && (value === "" || value.startsWith("--")))) die(message)
   return value
 }
 
-// What a verb takes after its file, and nothing else. A flag misspelt was
-// once simply not seen: `apply --dryrun` wrote the board it was meant only to
-// try, and `--froce` read as no flag at all. `valued` are the flags followed
-// by a value, which is skipped here and read through valueAfter, so a note
-// may begin with "--".
-function onlyFlags(args, verb, flags, valued) {
-  const known = flags.concat(valued || [])
+// What a verb takes after its file, and nothing else. Flags and values are
+// parsed in one pass so a flag-like value (such as `--note --force`) can never
+// be mistaken for an authorization flag.
+function parseFlags(args, verb, flags, valued) {
+  const specs = valued || {}
+  const known = flags.concat(Object.keys(specs))
+  const seen = Object.create(null)
+  const values = Object.create(null)
   for (let i = 0; i < args.length; i++) {
-    if ((valued || []).includes(args[i])) { i++; continue }
-    if (!flags.includes(args[i]))
-      die(`${verb}: ${args[i].startsWith("-") ? "there is no flag " : "nothing more is expected, not "}${args[i]}`,
-          known.length ? known : "it takes no flags")
+    const arg = args[i]
+    if (Object.prototype.hasOwnProperty.call(specs, arg)) {
+      const spec = specs[arg]
+      const value = valueAfter(args, i, spec.missing, spec.isPath)
+      i++
+      if (spec.multi) (values[arg] || (values[arg] = [])).push(value)
+      else values[arg] = value
+      continue
+    }
+    if (flags.includes(arg)) { seen[arg] = true; continue }
+    die(`${verb}: ${arg.startsWith("-") ? "there is no flag " : "nothing more is expected, not "}${arg}`,
+        known.length ? known : "it takes no flags")
   }
+  return { has: f => seen[f] === true, get: f => values[f], all: f => values[f] || [] }
 }
 
 // ------------------------------------------------------------------ the board
@@ -123,38 +133,61 @@ function onlyFlags(args, verb, flags, valued) {
 // next free id: exactly what the plugin holds, minus the camera and what is
 // selected.
 
-// The declared format version, straight from the file. readFile does not hand
-// it back — it refuses anything it does not know outright — so a board from a
-// newer Omarchyform looks the same to it as a corrupt one. They are not the
-// same thing and this has to be able to say which.
-function declaredVersion(text) {
-  try {
-    const parsed = JSON.parse(text)
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
-      return typeof parsed.version === "number" ? parsed.version : 1
-  } catch { /* not JSON at all; the caller reports that */ }
-  return null
-}
-
 function readText(file) {
   try { return fs.readFileSync(file, "utf8") }
   catch (error) { die("cannot read " + file, error.code || String(error)) }
 }
 
-// A board's text, loaded the way the plugin loads it: readFile, then the two
-// models filled from what it found. Anything that is not a board this
-// understands ends the run with the reason.
-function loadBoard(file, text) {
-  const version = declaredVersion(text)
-  const data = S.readFile(text)
+// Bounded single-descriptor read for render: refuses non-regular files and
+// oversized boards before allocating more than the board byte cap.
+function readTextBounded(file, maxBytes) {
+  let fd = -1
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
+    const info = fs.fstatSync(fd)
+    if (!info.isFile()) die(file + " is not a plain file")
+    if (info.size > maxBytes) die(file + " is " + S.TOO_LARGE)
+    const chunks = []
+    let total = 0
+    const buf = Buffer.allocUnsafe(65536)
+    while (true) {
+      const want = Math.min(buf.length, maxBytes - total + 1)
+      const n = fs.readSync(fd, buf, 0, want, null)
+      if (n === 0) break
+      total += n
+      if (total > maxBytes) die(file + " is " + S.TOO_LARGE)
+      chunks.push(Buffer.from(buf.subarray(0, n)))
+    }
+    return Buffer.concat(chunks, total).toString("utf8")
+  } catch (error) {
+    die("cannot read " + file, error.code || String(error))
+  } finally {
+    if (fd >= 0) try { fs.closeSync(fd) } catch {}
+  }
+}
+
+// As in readFile, but keep the declared version for diagnostics. A board
+// with a full connector set or legacy history should only be parsed once.
+function loadBoard(file, text, forRender = false) {
+  if (forRender && Buffer.byteLength(text) > S.MAX_BOARD_BYTES) die(file + " is " + S.TOO_LARGE)
+  let parsed
+  try { parsed = S.parseJson(text) } catch { die(file + " is not a board this understands") }
+  const version = parsed && typeof parsed.version === "number" ? parsed.version : 1
+  const data = S.boardOf(parsed)
   if (!data) {
     // A board from a newer Omarchyform is not a broken one. The board itself
     // opens it read-only rather than saving over what it cannot represent, and
     // saying "not a board" here would invite someone to throw it away.
-    if (version !== null && version > S.FORMAT_VERSION)
+    if (version > S.FORMAT_VERSION)
       die(file + ` is format ${version}, newer than this understands`,
           "the board itself would open it read-only rather than losing anything")
     die(file + " is not a board this understands")
+  }
+  // Inspect and validate can diagnose a board over a limit and apply can
+  // repair it. Rendering must refuse it before building either model.
+  if (forRender) {
+    const beyond = S.boardLimit(data)
+    if (beyond !== "") die(`${file} ${beyond}`, "the board opens it empty and read-only, so there is no picture of it to make")
   }
   const items = new RowModel()
   const links = new RowModel()
@@ -176,8 +209,16 @@ function readBoard(file) {
 // the revision this process read: two writers that both read the same version
 // cannot both believe they are updating it. `expected` is "-" when the caller
 // has said outright to write over whatever is there.
-function writeBoard(board, file, expected) {
+function writeBoard(board, file, expected, dryRun = false, fresh = false) {
+  // Apply is a transaction. Validate the final set once, so a script can
+  // repair several labels together without scanning every link per edit.
+  const refused = S.linkLabelLimit(S.linkRows(board.links))
+  if (refused) die(`${file} ${refused}`, "shorten or clear connector labels before saving")
   const text = S.writeFile(board.items, board.links, board.nextId)
+  const bytes = Buffer.byteLength(text)
+  if (bytes > S.MAX_BOARD_BYTES)
+    die(file + " would be " + S.TOO_LARGE, "the board opens no larger than that; nothing was written")
+  if (dryRun) return bytes
   const target = path.resolve(file)
   // What this replaces is kept as an earlier version when the last one kept
   // is ten minutes old or more, as it is when the board saves itself.
@@ -188,14 +229,14 @@ function writeBoard(board, file, expected) {
   if (versionsRoot) fs.mkdirSync(versionsRoot, { recursive: true, mode: 0o700 })
   const written = helper("commit",
     [target, aside(target, "backup"), aside(target, "lock"), expected === undefined ? "-" : expected,
-     "", "", versions, versionsRoot, "spaced"], text)
+     "", "", versions, versionsRoot, fresh ? "fresh" : "spaced"], text)
   if (written.status === 7)
     die(file + " changed since it was read", "another writer got there first; read it again, or pass --force")
   if (written.status === 5)
     die(file + " would be " + S.TOO_LARGE, "the board opens no larger than that; nothing was written")
   if (written.status !== 0)
     die("cannot write " + file, (written.stderr || "").trim() || "exit " + written.status)
-  return text.length
+  return bytes
 }
 
 function rowOf(board, id) {
@@ -357,8 +398,26 @@ const OPS = {
         }
       }
       if (board.links.count >= S.MAX_LINKS) die("link: " + S.FULL_LINKS.toLowerCase())
-      board.links.append({ lfrom: from, lto: to })
+      board.links.append({ lfrom: from, lto: to, llabel: "" })
       return { linked: [from, to] }
+    }
+  },
+  setLinkLabel: {
+    args: "from, to, text",
+    does: "label the connector between two items in either direction, or clear it with empty text",
+    run(board, a) {
+      if (a.length !== 3 || typeof a[2] !== "string")
+        die("setLinkLabel: needs two item ids and a string")
+      const from = Number(a[0]), to = Number(a[1])
+      if (!S.isItemId(from) || !S.isItemId(to) || typeof a[0] === "boolean" || typeof a[1] === "boolean")
+        die("setLinkLabel: needs two item ids")
+      if (a[2].length > S.MAX_LINK_LABEL_LENGTH)
+        die(`setLinkLabel: a connector label holds at most ${S.MAX_LINK_LABEL_LENGTH} characters`)
+      const at = S.linkAt(board.links, from, to).at
+      if (at < 0) die(`setLinkLabel: no connector between ${from} and ${to}`)
+      board.links.setProperty(at, "llabel", S.linkLabel(a[2]))
+      const link = board.links.get(at)
+      return { changed: [link.lfrom, link.lto] }
     }
   },
   unlink: {
@@ -382,27 +441,27 @@ const OPS = {
 function verbNew(args) {
   const file = args.shift()
   if (!file) die("new: needs a file to write")
-  onlyFlags(args, "new", ["--force"], ["--note"])
-  if (fs.existsSync(file) && !args.includes("--force"))
+  const opts = parseFlags(args, "new", ["--force"], {
+    "--note": { missing: "new: --note needs the note's text", multi: true }
+  })
+  const force = opts.has("--force")
+  if (fs.existsSync(file) && !force)
     die(file + " already exists; pass --force to write over it")
   const board = { items: new RowModel(), links: new RowModel(), nextId: 1 }
-  const notes = []
-  for (let i = 0; i < args.length; i++)
-    if (args[i] === "--note") notes.push(valueAfter(args, i++, "new: --note needs the note's text"))
   // Laid out along a row, far enough apart to read as separate thoughts.
-  notes.forEach((text, i) => OPS.add.run(board, ["note", i * 260, 0, 220, 160, text]))
+  opts.all("--note").forEach((text, i) => OPS.add.run(board, ["note", i * 260, 0, 220, 160, text]))
   // Nothing is expected to be there. With --force, whatever is there is what
   // this was told to replace.
-  const bytes = writeBoard(board, file, args.includes("--force") ? "-" : "")
+  const bytes = writeBoard(board, file, force ? "-" : "", false, true)
   answer({ ok: true, file, items: board.items.count, bytes })
 }
 
 function verbInspect(args) {
   const file = args.shift()
   if (!file) die("inspect: needs a board to read")
-  onlyFlags(args, "inspect", ["--full"])
+  const opts = parseFlags(args, "inspect", ["--full"])
   const board = readBoard(file)
-  const full = args.includes("--full")
+  const full = opts.has("--full")
   const items = S.itemRows(board.items)
   const out = {
     ok: true, file, version: board.version, nextId: board.nextId,
@@ -421,7 +480,7 @@ function verbInspect(args) {
 function verbValidate(args) {
   const file = args.shift()
   if (!file) die("validate: needs a board to read")
-  onlyFlags(args, "validate", [])
+  parseFlags(args, "validate", [])
   const { data, items, links, version } = loadBoard(file, readText(file))
   // What loading had to repair. A board is hand-editable and shareable, so
   // this is the difference between what is on disk and what would be drawn.
@@ -443,6 +502,8 @@ function verbValidate(args) {
   }
   const crowded = S.tooManyRows(data)
   if (crowded !== "") warnings.push(`it ${crowded}; the board opens read-only until there are fewer`)
+  const labels = S.linkLabelLimit(data.links)
+  if (labels) warnings.push(`it ${labels}; the board opens read-only until the labels are shorter`)
   if (fs.statSync(file).size > S.MAX_BOARD_BYTES)
     warnings.push(`it is ${S.TOO_LARGE}; the board opens read-only until it is smaller`)
   answer({ ok: true, file, version, items: items.count, links: links.count, repairs, warnings })
@@ -452,9 +513,10 @@ function verbApply(args) {
   const file = args.shift()
   if (!file) die("apply: needs a board to change")
   const source = args[0] && !args[0].startsWith("--") ? args.shift() : "-"
-  onlyFlags(args, "apply", ["--dry-run", "--force"], ["--out"])
-  const at = args.indexOf("--out")
-  const out = at >= 0 ? valueAfter(args, at, "apply: --out needs a file to write to", true) : file
+  const opts = parseFlags(args, "apply", ["--dry-run", "--force"], {
+    "--out": { missing: "apply: --out needs a file to write to", isPath: true }
+  })
+  const out = opts.get("--out") !== undefined ? opts.get("--out") : file
   let raw
   try { raw = source === "-" ? fs.readFileSync(0, "utf8") : fs.readFileSync(source, "utf8") }
   catch (error) { die("cannot read operations from " + source, error.code || String(error)) }
@@ -474,16 +536,14 @@ function verbApply(args) {
     results.push(Object.assign({ op: entry.op }, op.run(board, operationArgs(entry, i))))
   })
 
-  if (args.includes("--dry-run")) {
-    answer({ ok: true, file, dryRun: true, applied: results, items: board.items.count, links: board.links.count })
-    return
-  }
   // Writing back to the board it came from expects that board to still be the
   // version it was read from. Writing somewhere else is a new file's business.
-  const expected = path.resolve(out) === path.resolve(file) && !args.includes("--force")
+  const expected = path.resolve(out) === path.resolve(file) && !opts.has("--force")
     ? board.revision : "-"
-  const bytes = writeBoard(board, out, expected)
-  answer({ ok: true, file: out, applied: results, items: board.items.count, links: board.links.count, bytes })
+  const dryRun = opts.has("--dry-run")
+  const bytes = writeBoard(board, out, expected, dryRun)
+  answer({ ok: true, file: dryRun ? file : out, ...(dryRun ? { dryRun } : { bytes }),
+    applied: results, items: board.items.count, links: board.links.count })
 }
 
 // An operation's arguments are a list of plain values. JSON can also hand
@@ -503,13 +563,14 @@ function operationArgs(entry, i) {
 }
 
 function verbOps(args) {
-  onlyFlags(args, "ops", [])
+  parseFlags(args, "ops", [])
   answer({
     ok: true,
     ops: Object.keys(OPS).map(name => ({ op: name, args: OPS[name].args, does: OPS[name].does })),
     kinds: S.KINDS, tints: S.TINTS, textures: S.TEXTURES, minimumSize: S.MIN_SIZE,
     maximumSize: S.MAX_SIZE, maximumCoordinate: S.MAX_COORD,
-    maximumItems: S.MAX_ITEMS, maximumConnectors: S.MAX_LINKS
+    maximumItems: S.MAX_ITEMS, maximumConnectors: S.MAX_LINKS,
+    maximumLinkLabelLength: S.MAX_LINK_LABEL_LENGTH, maximumLinkLabelBytes: S.MAX_LINK_LABEL_BYTES
   })
 }
 
@@ -531,17 +592,21 @@ const RENDER_EXITS = {
 // A board at every limit is drawn in well under this; past it something is
 // stuck, and the answer says so rather than waiting.
 const RENDER_MS = 120000
+let renderDeadline = 0
 
 // Which of a board's pictures may be opened: "" for one found fit, and why
 // not for any other. An answer the helper did not give is not a picture to
 // draw, as in the shell.
 function checkedPictures(rows, imagesDir) {
   const names = S.pictureNames(rows)
-  const states = {}
+  const states = Object.create(null)
   if (!names.length) return states
+  const remaining = renderDeadline > 0 ? Math.max(1000, renderDeadline - Date.now()) : RENDER_MS
   const out = spawnSync("bash", [PICTURE_HELPER, "checkimages", imagesDir],
-    { encoding: "utf8", input: names.map(name => name + "\t\n").join("") })
-  const answers = out.status === 0 ? S.pictureAnswers(out.stdout || "") : {}
+    { encoding: "utf8", input: names.map(name => name + "\t\n").join(""), timeout: remaining })
+  if (out.error && out.error.code === "ETIMEDOUT")
+    die("the picture took too long to draw", `gave up after ${RENDER_MS / 1000} seconds; nothing was written`)
+  const answers = out.status === 0 ? S.pictureAnswers(out.stdout || "") : Object.create(null)
   for (const name of names)
     states[name] = Object.prototype.hasOwnProperty.call(answers, name) ? answers[name].refused : "could not be checked"
   return states
@@ -566,8 +631,11 @@ function verbRender(args) {
   const out = args[1]
   if (!file || file.startsWith("--") || !out || out.startsWith("--"))
     die("render needs a board and a picture: omarchyform render <file> <picture.png>")
-  const rest = args.slice(2)
-  onlyFlags(rest, "render", ["--force"], ["--colors", "--only"])
+  const opts = parseFlags(args.slice(2), "render", ["--force"], {
+    "--colors": { missing: "--colors needs a palette" },
+    "--only": { missing: "--only needs ids, as 3,4,7" }
+  })
+  const force = opts.has("--force")
   if (!out.toLowerCase().endsWith(".png")) die("the picture is a PNG", "name it something.png")
   const target = path.resolve(out)
   if (target === path.resolve(file)) die("the picture cannot be written over the board")
@@ -577,23 +645,22 @@ function verbRender(args) {
   try { there = fs.lstatSync(target) } catch { /* nothing there */ }
   if (there && !there.isFile()) die(out + " is not a plain file", "the picture is written only as a file of its own")
   if (there && there.nlink > 1) die(out + " has other names", "it may be the board, or something else; nothing was written")
-  if (there && !rest.includes("--force")) die(out + " exists", "pass --force to write over it")
-  let colors = "light"
-  if (rest.includes("--colors")) colors = valueAfter(rest, rest.indexOf("--colors"), "--colors needs a palette")
+  if (there && !force) die(out + " exists", "pass --force to write over it")
+  const colors = opts.get("--colors") !== undefined ? opts.get("--colors") : "light"
   if (!S.exportPalette(colors)) die(`there is no palette ${colors}`, Object.keys(S.EXPORT_PALETTES))
 
+  renderDeadline = Date.now() + RENDER_MS
   // Bounded as the board bounds it: one it would open empty and read-only is
-  // not drawn from here either.
-  const loaded = loadBoard(file, readText(file))
-  const beyond = S.boardLimit(loaded.data)
-  if (beyond !== "") die(`${file} ${beyond}`, "the board opens it empty and read-only, so there is no picture of it to make")
+  // not drawn from here either, and a file past the byte cap is refused before
+  // allocating it in full.
+  const loaded = loadBoard(file, readTextBounded(file, S.MAX_BOARD_BYTES), true)
   const board = { items: loaded.items, links: loaded.links, nextId: S.nextFreeId(loaded.items, loaded.data.nextId) }
   const rows = S.itemRows(board.items)
   // What is asked for by id is cropped to by place, as the board crops to
   // what is marked.
   const only = []
-  if (rest.includes("--only")) {
-    for (const part of valueAfter(rest, rest.indexOf("--only"), "--only needs ids, as 3,4,7").split(",")) {
+  if (opts.get("--only") !== undefined) {
+    for (const part of opts.get("--only").split(",")) {
       if (!/^[0-9]+$/.test(part)) die(`--only takes ids, not ${part}`, "as 3,4,7")
       const at = rows.findIndex(row => row.id === Number(part))
       if (at < 0) die(`there is no item ${part}`)
@@ -624,8 +691,9 @@ function verbRender(args) {
     // Its own runtime folder as well, so the instance it registers and the
     // log it keeps are in the stage and go with it, and nothing of it is left
     // beside the running shell's.
+    const remaining = Math.max(1000, renderDeadline - Date.now())
     const run = spawnSync("qs", ["--no-color", "-p", SCENE], {
-      encoding: "utf8", timeout: RENDER_MS, maxBuffer: 16 * 1024 * 1024,
+      encoding: "utf8", timeout: remaining, maxBuffer: 16 * 1024 * 1024,
       env: { ...process.env, QT_QPA_PLATFORM: "offscreen", QT_QPA_PLATFORMTHEME: "", QT_QUICK_BACKEND: "software",
              QML_DISABLE_DISK_CACHE: "1", XDG_RUNTIME_DIR: stage, OMARCHYFORM_RENDER_DIR: stage }
     })
@@ -645,13 +713,17 @@ function verbRender(args) {
       // renamed over it, which replaces a name rather than writing into
       // whatever the name leads to.
       try {
-        if (!rest.includes("--force")) fs.copyFileSync(drawn, target, fs.constants.COPYFILE_EXCL)
+        fs.chmodSync(drawn, 0o600)
+        if (!force) fs.copyFileSync(drawn, target, fs.constants.COPYFILE_EXCL)
         else {
-          const beside = path.join(path.dirname(target), "." + path.basename(target) + ".omarchyform-" + process.pid)
+          const beside = path.join(path.dirname(target), "." + path.basename(target) + ".omarchyform-" + process.pid + "-" + Date.now())
+          let created = false
           try {
             fs.copyFileSync(drawn, beside, fs.constants.COPYFILE_EXCL)
+            created = true
             fs.renameSync(beside, target)
-          } finally { fs.rmSync(beside, { force: true }) }
+            created = false
+          } finally { if (created) fs.rmSync(beside, { force: true }) }
         }
       } catch (error) {
         failed = error.code === "EEXIST" ? [out + " exists", "it appeared while the picture was drawn; pass --force to write over it"]
@@ -685,7 +757,7 @@ function verbSkill(args) {
   const action = args[0]
   if (action !== undefined && action !== "install" && action !== "remove")
     die(`skill: ${action.startsWith("-") ? "there is no flag " : "nothing more is expected, not "}${action}`, ["install", "remove"])
-  onlyFlags(args.slice(1), "skill", [])
+  parseFlags(args.slice(1), "skill", [])
   if (!fs.existsSync(path.join(SKILL, "SKILL.md"))) die("the skill is not beside this program", SKILL)
   const shared = path.join(HOME, ".agents/skills")
   const places = [shared, ...AGENT_FOLDERS.map(folder => path.join(HOME, folder))].map(folder => path.join(folder, "omarchyform"))

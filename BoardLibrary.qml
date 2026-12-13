@@ -283,7 +283,7 @@ Item {
 
     var stamp = Qt.formatDateTime(new Date(), "yyyyMMdd-hhmmss")
     var file = Store.trashFile(library.trashEntries, e.path, stamp)
-    trashProc.pending = { file: file, path: e.path, dir: e.dir, at: stamp }
+    trashProc.pendingEntry = { file: file, path: e.path, dir: e.dir, at: stamp }
     trashProc.command = library.fileCommand("move", [library.boardsDir, e.path, library.trashDir, file,
                                                      library.versionsOf(e.path), library.versionsInTrash(file), library.versionsDir])
     trashProc.running = true
@@ -406,7 +406,7 @@ Item {
   }
 
 
-  Process {
+  BoardProcess {
     id: scanProc
     command: ["find", library.boardsDir, "-mindepth", "1", "-printf", "%y\\t%P\\n"]
     stdout: StdioCollector {
@@ -452,17 +452,17 @@ Item {
 
   BoardFileProcess {
     id: trashProc
-    property var pending: null
+    property var pendingEntry: null
     onExited: function (code) {
-      if (code === 0 && trashProc.pending) {
+      if (code === 0 && trashProc.pendingEntry) {
         var next = library.trashEntries.slice()
-        next.push(trashProc.pending)
+        next.push(trashProc.pendingEntry)
         library.saveTrashIndex(next)
         library.notice(library.t("moved to the trash · t in the browser to get it back"))
       } else if (code !== 0) {
         library.message = library.t("could not move that to the trash")
       }
-      trashProc.pending = null
+      trashProc.pendingEntry = null
       library.rescan()
     }
   }

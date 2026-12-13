@@ -114,6 +114,7 @@ useful regressions, but the live suite verifies the host integration.
 | `BoardExchange.qml` | Saving a copy to share and opening one, apart from the open board's saves |
 | `BoardImage.qml` | The read-only scene a PNG export is drawn from: no grid, grips or selection |
 | `BoardRender.qml` | Offscreen Quickshell entry point driven by `bin/omarchyform render` |
+| `BoardProcess.qml` | Wrapper around `Process` that turns silent launch failures into `exited(127, 0)` |
 | `BoardFileProcess.qml` | Stdin-based NUL-delimited transport to `BoardFiles.py` |
 | `BoardFiles.py` | Private in-process filesystem helper (locking, commits, backups, versions, moves, purge) |
 | `BoardFiles.sh` | Image, clipboard and compatibility helper |
@@ -138,8 +139,9 @@ npm run mutate  # mutation testing
 npm run bench   # board marshalling cost at size
 npm run bench:scene # what a board costs to draw, at size; needs a compositor
 npm run bench:connectors # what connectors cost while a board is in use; offscreen
+node tests/omarchy.js --live --link-history # dense edits and undo/redo in an isolated Quickshell process
 npm run test:qml # headless persistence tests; requires installed Quickshell
-npm run test:paste # live canvas image paste test; uses an isolated clipboard stub and board library
+npm run test:paste # live image and connector label paste using an isolated clipboard stub and board library
 npm run test:windowmode # live tiled default, bar preference, window switching and reopening; isolated board data
 node tests/i18n.js # the catalogs against the source; --write-english, --pending; also part of npm test
 npm run test:render # `omarchyform render`, read back pixel by pixel; drawing needs Quickshell, also part of npm test
@@ -298,9 +300,10 @@ it, then zoomed out, then saved and opened again; by `bin/omarchyform
 validate`; and, for a board of a megabyte or more, by a real `BoardSession`
 in Quickshell (`tests/hostile/session.qml`), which opens it and reads it again
 once another process has replaced it. That part needs `qs`: CI has none and
-skips it, so run `test:hostile` locally before a release. Each is held to the longest it may stop the shell drawing at once,
-its worst frame; the ones still over the default are listed by name in
-`tests/hostile.js` with a ceiling, so they cannot get worse unnoticed. `node tests/hostile.js <name>...` runs only those named. CI runs it
+skips it, so run `test:hostile` locally before a release. The board and
+session each have a two-second ceiling on any single pause, including for
+old histories and escaped strings. The CLI has the same limit on total time.
+`node tests/hostile.js <name>...` runs only those named. CI runs it
 as its own job, not a required check, with the budgets tripled.
 The CLI reply must match the fixture's expected success, canvas-limit warning
 or refusal and exit status; valid JSON alone is not a pass. The QML part uses

@@ -35,6 +35,25 @@ Item {
   // ---- what is on the board, and what has been done to it
   property alias items: itemModel
   property alias links: linkModel
+  property int docSerial: 0
+  property var selectedLink: null
+  property bool editingLink: false
+  function selectLink(from, to) {
+    var match = Store.linkAt(ctl.links, from, to)
+    if (match.at < 0) return
+    var row = ctl.links.get(match.at)
+    ctl.selectedIndex = -1
+    ctl.selectedLink = { from: row.lfrom, to: row.lto, label: row.llabel || "" }
+  }
+  function beginLinkEdit() { ctl.editingLink = !!ctl.selectedLink && ctl.canEdit }
+  function cancelLinkEdit() { ctl.editingLink = false }
+  function commitLinkEdit(text) {
+    if (ctl.editingLink && ctl.canEdit) {
+      var link = ctl.selectedLink
+      ctl.selectedLink = { from: link.from, to: link.to, label: Store.linkLabel(text) }
+      ctl.cancelLinkEdit()
+    }
+  }
   property int selectedIndex: -1
   property int editIndex: -1
   property int linkingFrom: -1
@@ -69,6 +88,7 @@ Item {
       diskChanged: ctl.diskChanged, damaged: ctl.damaged, failureText: ctl.failureText,
       paletteVisible: ctl.paletteVisible, arranging: ctl.arranging,
       showPinned: ctl.showPinned, editing: ctl.editIndex >= 0,
+      editingLink: ctl.editingLink, selectedLink: ctl.selectedLink,
       linking: ctl.linkingFrom >= 0, gluing: ctl.gluingFrom >= 0, statusText: ctl.statusText,
       switching: ctl.pendingBoard !== null
     }
@@ -84,8 +104,8 @@ Item {
   property var pictureStates: ({})
   function pictureState(name) { return pictureStates[name] !== undefined ? pictureStates[name] : "" }
   function imagePath(name) { return name === "" || pictureState(name) !== "" ? "" : ctl.redPixels }
-  function pointerSelect(index, additive) { ctl.selectedIndex = index; ctl.editIndex = -1 }
-  function selectOnly(index) { ctl.selectedIndex = index }
+  function pointerSelect(index, additive) { ctl.selectOnly(index); ctl.editIndex = -1 }
+  function selectOnly(index) { ctl.selectedLink = null; ctl.selectedIndex = index }
   function markInRect(x0, y0, x1, y1, additive) { ctl.markedRect = [x0, y0, x1, y1] }
   function moveTargets(dx, dy) {
     var i = Math.max(0, ctl.selectedIndex)
@@ -106,7 +126,7 @@ Item {
   function scheduleSave() { ctl.saveCount++ }
   function flushSave() {}
   function stopEditing() { ctl.editIndex = -1 }
-  function editSelected() { ctl.editIndex = ctl.selectedIndex }
+  function editSelected() { if (ctl.selectedLink) ctl.beginLinkEdit(); else ctl.editIndex = ctl.selectedIndex }
   function addItem(kind, x, y) {
     itemModel.append({ iid: itemModel.count + 100, kind: kind, ix: x, iy: y, iw: 160, ih: 120,
                        itint: "foreground", itexture: "plain", itext: "", ipinned: false, isrc: "" })
@@ -295,8 +315,6 @@ Item {
     property int fontHeading: 18
     property int borderWidth: 1
     property int cornerRadius: 0
-    readonly property var markupColors: ({ foreground: "#cccccc", accent: "#00ffff",
-                                           urgent: "#ff5555", muted: "#888888" })
     function sp(n) { return n }
     function tintFill(tint, strong) { return "#181818" }
     function tintBorder(tint, strong) { return "#cccccc" }

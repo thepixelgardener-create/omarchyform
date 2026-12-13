@@ -111,7 +111,9 @@ Item {
     // A new split is a second view of the board that is open, where this one
     // is looking, with the keyboard in it: b there opens another board.
     var fresh = root.panes[1]
+    var prior = fresh.doc
     fresh.doc = from.doc
+    if (prior && prior !== from.doc) root.dropIfUnviewed(prior)
     fresh.resetSelection(true)
     fresh.camX = from.camX
     fresh.camY = from.camY
@@ -204,8 +206,30 @@ Item {
   // A pane asks for a board. Which of four things that is depends on who else
   // is showing what — see "Switching boards in a pane" in
   // docs/splitview-timeline-plan.md.
+  function paneVisible(pane) {
+    if (!pane) return false
+    if (pane === root.activePane) return true
+    return root.split && (pane === root.panes[0] || pane === root.panes[1])
+  }
+
+  function exchangeStatusPane() {
+    return root.paneVisible(root.exchangePane) ? root.exchangePane : root.activePane
+  }
+
+  // If another pane opened `path` while this document was finishing a save,
+  // rebind this document's viewers to that existing document instead of
+  // creating a second editable document for the same file.
+  function switchDocToExisting(doc, path) {
+    const existing = root.documentAt(path)
+    if (!existing || existing === doc) return false
+    const panes = root.panesViewing(doc)
+    for (let i = 0; i < panes.length; i++) root.bind(panes[i], existing)
+    root.dropIfUnviewed(doc)
+    return true
+  }
+
   function openInPane(pane, path, fresh) {
-    if (!Store.safeRelative(path)) return
+    if (!Store.safeRelative(path) || !root.paneVisible(pane)) return
     if (!pane.doc) { root.bind(pane, root.documentAt(path) || root.createDocument(path, fresh)); return }
     var doc = pane.doc
     if (path === doc.currentBoard && !fresh) return
@@ -227,9 +251,11 @@ Item {
   property var pendingLeave: null
   function leavePane(pane, then) {
     var doc = pane.doc
+    if (doc && doc.pointerOwner === pane) pane.finishPointerEdit(true)
     var other = root.otherOf(pane)
     if (!doc || (other !== null && other.doc === doc)) { then(); return }
     if (root.pendingLeave !== null || !root.mayLeave(pane)) return
+    if (doc.pointerOwner) doc.pointerOwner.finishPointerEdit(true)
     doc.flushSave()
     if (doc.saving) {
       pane.leaving = true
@@ -280,7 +306,7 @@ Item {
     interval: 20
     repeat: true
     running: root.launchNewBoard
-    onTriggered: if (root.stateReady && !root.library.busy && !boardExchange.busy) {
+    onTriggered: if (root.stateReady && !root.library.busy && root.exchangeIdle) {
       root.launchNewBoard = false
       root.activePane.newBoard()
     }
@@ -300,8 +326,8 @@ Item {
     interval: 20
     repeat: true
     running: root.launchOpenPath !== ""
-    onTriggered: if (root.stateReady && !root.library.busy && !boardExchange.busy) {
-      var path = root.launchOpenPath
+    onTriggered: if (root.stateReady && !root.library.busy && root.exchangeIdle) {
+      const path = root.launchOpenPath
       root.launchOpenPath = ""
       boardExchange.importPath(path)
     }
@@ -311,27 +337,41 @@ Item {
   // in flight, and stays with the pane that started an import, an export or a
   // file dialog until that has finished, so the answer lands where it was asked.
   property BoardPane exchangePane: firstPane
+  property int exchangeDocSerial: 0
   readonly property bool exchangeIdle: !boardExchange.busy && !boardExchange.dialogOpen
   onActivePaneChanged: if (root.exchangeIdle) root.exchangePane = root.activePane
-  onExchangeIdleChanged: if (root.exchangeIdle) root.exchangePane = root.activePane
+  onExchangeIdleChanged: if (root.exchangeIdle) root.exchangePane = root.activePane; else root.exchangeDocSerial = root.exchangePane ? root.exchangePane.docSerial : 0
 
   BoardExchange {
     id: boardExchange
     ctl: root.exchangePane
     onCreated: function(path, editFirst) {
-      var pane = root.exchangePane
-      if (editFirst) pane.pendingFirstNote = path
-      pane.openBoard(path, false)
       root.library.rescan()
-      pane.flash(editFirst ? root.t("New board · F2 to name it") : root.t("Board imported") + boardExchange.createdNote, "board")
+      var pane = root.exchangePane
+      var message = editFirst ? root.t("New board · F2 to name it") : root.t("Board imported") + boardExchange.createdNote
+      if (root.paneVisible(pane) && pane.doc !== null && pane.docSerial === root.exchangeDocSerial) {
+        if (editFirst) pane.pendingFirstNote = path
+        pane.openBoard(path, false)
+        pane.flash(message, "board")
+        return
+      }
+      var target = root.exchangeStatusPane()
+      if (target) target.flash(message, "board")
     }
-    onFinished: function(message, kind) { root.exchangePane.flash(message, kind) }
-    onFailed: function(message, kind) { root.exchangePane.report(message, kind) }
+    onFinished: function(message, kind) {
+      var target = root.exchangeStatusPane()
+      if (target) target.flash(message, kind)
+    }
+    onFailed: function(message, kind) {
+      if (root.copyingFor && !boardExchange.busy) root.copyingFor = null
+      var target = root.exchangeStatusPane()
+      if (target) target.report(message, kind)
+    }
     onCopied: function(name) {
       root.library.rescan()
-      var doc = root.copyingFor
+      var copy = root.copyingFor
       root.copyingFor = null
-      if (doc) doc.keptAsCopy(name)
+      if (copy && copy.doc) copy.doc.keptAsCopy(name, copy.text, copy.board)
     }
   }
   readonly property BoardExchange exchange: boardExchange
@@ -342,7 +382,7 @@ Item {
   property var copyingFor: null
   function saveConflictCopy(doc, text, name) {
     if (!boardExchange.saveCopy(text, name)) return
-    root.copyingFor = doc
+    root.copyingFor = { doc: doc, text: text, board: doc.currentBoard }
   }
 
   // Configurable from the bar widget's settings, and remembered in state.json
@@ -550,13 +590,21 @@ Item {
     if (step !== null) root.step = step
   }
 
+  function parsePayload(payloadJson) {
+    if (payloadJson && typeof payloadJson === "object" && !Array.isArray(payloadJson)) return payloadJson
+    if (typeof payloadJson !== "string" || payloadJson.length > 65536) return null
+    try {
+      const parsed = Store.parseJson(payloadJson || "{}")
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null
+    } catch (e) { return null }
+  }
+
   // A summon from the bar carries that widget's settings. Applying them here
   // and writing them to state keeps the two entry points in step: configure on
   // the bar, and the keybinding opens the same board the same way.
   function applyPayload(payloadJson) {
-    var p = null
-    try { p = Store.parseJson(payloadJson || "{}") } catch (e) { return false }
-    if (!p || !p.settings) return false
+    var p = root.parsePayload(payloadJson)
+    if (!p || !p.settings || typeof p.settings !== "object" || Array.isArray(p.settings)) return false
     var st = p.settings
     root.takeSettings(st)
     if (!root.canvasBackgroundChosen) {
@@ -573,12 +621,11 @@ Item {
   }
 
   function open(payloadJson) {
-    var request = null
-    try { request = Store.parseJson(payloadJson || "{}") } catch (e) {}
+    var request = root.parsePayload(payloadJson || "{}")
     if (request && request.action === "new") root.launchNewBoard = true
     if (request && request.action === "open" && typeof request.path === "string" && request.path !== "")
       root.launchOpenPath = request.path
-    if (root.applyPayload(payloadJson)) root.writeState()
+    if (request && root.applyPayload(request)) root.writeState()
     root.boardScreen = root.focusedScreen()
     root.leaveWarned = false
     root.opened = true
@@ -704,13 +751,13 @@ Item {
   readonly property int pictureBatch: 32
   function pictureState(name) {
     if (!Store.imageIsValid(name)) return "missing"
-    var known = root.pictures[name]
+    var known = Object.prototype.hasOwnProperty.call(root.pictures, name) ? root.pictures[name] : undefined
     if (known === undefined) { root.askPicture(name, ""); return "waiting" }
     return known.checking ? "waiting" : known.refused
   }
   function askPicture(name, revision) {
     var queue = root.pictureQueue
-    if (queue.revisions.hasOwnProperty(name)) return
+    if (Object.prototype.hasOwnProperty.call(queue.revisions, name)) return
     queue.revisions[name] = revision
     queue.names.push(name)
     if (!queue.queued) {
@@ -722,9 +769,9 @@ Item {
   // case a file changed under its name. One unchanged since it was found fit
   // costs a share of one stat.
   function recheckPictures(names) {
-    var next = Object.assign({}, root.pictures)
+    var next = Object.assign(Object.create(null), root.pictures)
     for (var i = 0; i < names.length; i++) {
-      var known = next[names[i]]
+      var known = Object.prototype.hasOwnProperty.call(next, names[i]) ? next[names[i]] : undefined
       if (known === undefined) continue
       next[names[i]] = { refused: known.refused, revision: known.revision, checking: true }
       root.askPicture(names[i], known.revision)
@@ -736,10 +783,10 @@ Item {
     queue.queued = false
     if (pictureCheck.running || queue.names.length === 0) return
     var batch = queue.names.splice(0, root.pictureBatch)
-    var next = Object.assign({}, root.pictures)
+    var next = Object.assign(Object.create(null), root.pictures)
     var lines = []
     for (var i = 0; i < batch.length; i++) {
-      var known = next[batch[i]]
+      var known = Object.prototype.hasOwnProperty.call(next, batch[i]) ? next[batch[i]] : undefined
       lines.push(batch[i] + "\t" + queue.revisions[batch[i]] + "\n")
       delete queue.revisions[batch[i]]
       next[batch[i]] = { refused: known ? known.refused : "", revision: known ? known.revision : "", checking: true }
@@ -754,10 +801,10 @@ Item {
   // An answer the helper did not give, because it failed or was cut short, is
   // not a picture to draw.
   function checkedPictures(asked, code, text) {
-    var answers = code === 0 ? Store.pictureAnswers(text) : ({})
-    var next = Object.assign({}, root.pictures)
+    var answers = code === 0 ? Store.pictureAnswers(text) : Object.create(null)
+    var next = Object.assign(Object.create(null), root.pictures)
     for (var i = 0; i < asked.length; i++) {
-      var found = answers.hasOwnProperty(asked[i]) ? answers[asked[i]] : null
+      var found = Object.prototype.hasOwnProperty.call(answers, asked[i]) ? answers[asked[i]] : null
       next[asked[i]] = found ? { refused: found.refused, revision: found.revision, checking: false }
                              : { refused: Store.UNCHECKED_PICTURE, revision: "", checking: false }
     }
@@ -765,7 +812,7 @@ Item {
     root.checkPictures()
   }
 
-  Process {
+  BoardProcess {
     id: pictureCheck
     property var asked: []
     property string input: ""
@@ -801,7 +848,7 @@ Item {
     onExited: function(code) { root.storageChecked(code) }
   }
 
-  Process {
+  BoardProcess {
     id: migrateProc
     command: ["cp", "-n", root.legacyPath, root.boardsDir + "/board.json"]
     onExited: stateFile.path = root.statePath

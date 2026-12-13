@@ -25,6 +25,17 @@ ShellRoot {
   function check(condition, message) {
     if (!condition) { console.error("FAIL: " + message); Qt.quit(); throw new Error(message) }
   }
+  // Exercise the guard in Qt's own regexp engine. A quoted character spans
+  // two chunks, and what looks like an enormous array is all inside a string.
+  function checkJsonGuard() {
+    var text = "x".repeat(16 + 1023) + '"' + '\\",['.repeat(Store.MAX_JSON_OPEN) + "\\"
+    var history = JSON.stringify({ records: [{ op: "add", text: text }] })
+    var prefix = '{"history":' + history + ',"items":['
+    test.check(Store.jsonFits(prefix + '0,'.repeat(Store.MAX_JSON_OPEN - 1) + '0]}'),
+               "escaped quotes and delimiters in history stay inside their string")
+    test.check(!Store.jsonFits(prefix + '0,'.repeat(Store.MAX_JSON_OPEN) + '0]}'),
+               "an oversized list after history is still refused")
+  }
   function read(path) { reader.path = ""; reader.path = path; reader.reload(); reader.waitForJob(); return reader.text() }
   FileView { id: reader; blockLoading: true; blockAllReads: true; printErrors: false }
 
@@ -66,6 +77,7 @@ ShellRoot {
     onTriggered: {
       test.ticks++
       if (test.stage === 0) {
+        test.checkJsonGuard()
         var kept = ["future.json", "sameline.json", "broken.json"]
         for (var k = 0; k < kept.length; k++) test.before[kept[k]] = test.read(test.dir + "/" + kept[k])
         test.future = documents.createObject(test, { currentBoard: "future.json" })

@@ -13,6 +13,7 @@ if (!process.argv.includes('--live')) {
 const keep = process.argv.includes('--keep')
 const paste = process.argv.includes('--paste')
 const windowmode = process.argv.includes('--windowmode')
+const history = process.argv.includes('--link-history')
 const omarchy = process.env.OMARCHY_PATH || '/usr/share/omarchy'
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omarchyform-compat-'))
 try {
@@ -26,7 +27,8 @@ try {
     fs.cpSync(path.join(omarchy, 'shell', module), path.join(dir, module), { recursive: true })
   fs.mkdirSync(path.join(dir, 'services'))
   fs.copyFileSync(path.join(omarchy, 'shell/services/PluginShellApi.qml'), path.join(dir, 'services/PluginShellApi.qml'))
-  fs.copyFileSync(path.join(__dirname, windowmode ? 'qml/tst_windowmode.qml' : paste ? 'qml/tst_paste.qml' : 'qml/tst_omarchy.qml'), path.join(dir, 'shell.qml'))
+  const scenario = history ? 'linkhistory' : windowmode ? 'windowmode' : paste ? 'paste' : 'omarchy'
+  fs.copyFileSync(path.join(__dirname, 'qml/tst_' + scenario + '.qml'), path.join(dir, 'shell.qml'))
   // A picture: what the clipboard stub hands over, and what the main run
   // drops on a pane.
   fs.writeFileSync(path.join(dir, 'pixels.png'), Buffer.from(
@@ -51,12 +53,22 @@ try {
   // loader the plugin uses; this checks the plugin, running, actually opens it.
   const boards = path.join(home, '.local/share/omarchyform/boards')
   fs.mkdirSync(boards, { recursive: true })
+  if (history) fs.writeFileSync(path.join(boards, 'dense.json'),
+    require('./hostile-fixtures').fixtures.find(f => f.name === 'max-links-labeled').text())
   const built = spawnSync(process.execPath,
     [path.join(__dirname, '..', 'bin', 'omarchyform'), 'new', path.join(boards, 'from-cli.json'),
      '--note', 'built headlessly', '--note', 'by the command line'],
     { encoding: 'utf8', timeout: 10000, env: { ...process.env, HOME: home } })
   if (built.status !== 0) {
     console.error('could not build the board for the round trip:', built.stdout, built.stderr)
+    process.exitCode = 1
+  }
+  const linked = spawnSync(process.execPath,
+    [path.join(__dirname, '..', 'bin', 'omarchyform'), 'apply', path.join(boards, 'from-cli.json'), '-'],
+    { encoding: 'utf8', timeout: 10000, env: { ...process.env, HOME: home },
+      input: JSON.stringify([{ op: 'link', args: [1, 2] }, { op: 'setLinkLabel', args: [2, 1, 'yes'] }]) })
+  if (linked.status !== 0) {
+    console.error('could not label the connector for the round trip:', linked.stdout, linked.stderr)
     process.exitCode = 1
   }
 
@@ -79,7 +91,7 @@ try {
   // its boards folder first, so it never sees one: the first board must open
   // editable, not read-only because its path was checked before its folder
   // existed. Nothing is summoned, so no window appears.
-  if (!paste && !windowmode) {
+  if (!paste && !windowmode && !history) {
     const blockedHome = path.join(dir, 'blocked-home')
     const blockedData = path.join(blockedHome, '.local/share/omarchyform')
     fs.mkdirSync(blockedData, {recursive:true})
@@ -126,8 +138,10 @@ try {
   if (result.error || result.status !== 0 || !output.includes('OMARCHY_TESTS_PASSED') || /FAIL:|TypeError|ReferenceError|Binding loop|WARN scene|ERROR/.test(output)) {
     console.error(output, result.error || '')
     process.exitCode = 1
+  } else if (history) {
+    console.log(output.split('\n').filter(line => line.includes('LINK_HISTORY ')).join('\n'))
   } else if (windowmode) {
-    console.log('ok — bar window preference, W and reopened surfaces (live Wayland)')
+    console.log('ok — bar window preference, F11 and reopened surfaces (live Wayland)')
   } else if (paste) {
     console.log('ok — clipboard images reach the live canvas, repeat, undo and save')
   } else {

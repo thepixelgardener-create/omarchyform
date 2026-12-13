@@ -140,6 +140,24 @@ try {
 
   // Removal of our own files.
   assert.equal(run('--force').status, 0)
+  // Missing, malformed, or newer version markers are treated as locally modified
+  // and refused without --force on both install and uninstall.
+  const shippedDesktop = fs.readFileSync(target, 'utf8')
+  for (const [label, mutated] of [
+    ['missing version marker', shippedDesktop.replace(/X-Omarchyform-Entry-Version=\d+\n/, '')],
+    ['malformed version marker', shippedDesktop.replace(/X-Omarchyform-Entry-Version=\d+/, 'X-Omarchyform-Entry-Version=abc')],
+    ['zero version marker', shippedDesktop.replace(/X-Omarchyform-Entry-Version=\d+/, 'X-Omarchyform-Entry-Version=0')],
+    ['leading-zero octal version marker', shippedDesktop.replace(/X-Omarchyform-Entry-Version=\d+/, 'X-Omarchyform-Entry-Version=08')],
+    ['overflowing 64-bit version marker', shippedDesktop.replace(/X-Omarchyform-Entry-Version=\d+/, 'X-Omarchyform-Entry-Version=9999999999999999999')],
+    ['newer version marker', shippedDesktop.replace(/X-Omarchyform-Entry-Version=\d+/, 'X-Omarchyform-Entry-Version=999')]
+  ]) {
+    fs.writeFileSync(target, mutated)
+    assert.equal(run().status, 4, `install refuses ${label} without --force`)
+    assert.equal(fs.readFileSync(target, 'utf8'), mutated, `${label} kept on install`)
+    assert.equal(run('--uninstall').status, 4, `uninstall refuses ${label} without --force`)
+    assert.equal(fs.readFileSync(target, 'utf8'), mutated, `${label} kept on uninstall`)
+  }
+  assert.equal(run('--force').status, 0)
   assert.equal(run('--uninstall').status, 0)
   for (const [name, where] of installed)
     assert.equal(fs.existsSync(where), false, `${name} is gone`)

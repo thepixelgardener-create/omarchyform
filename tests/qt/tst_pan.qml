@@ -152,6 +152,9 @@ TestCase {
   }
 
   function test_connectorIndexFollowsModelRows() {
+    // Keep an actual connector on screen. An empty layer defers its index
+    // until the first connector or preview (covered in tst_links).
+    ctl.links.append({ lfrom: 1, lto: 3, llabel: "" })
     surface.repaintLinks()
     tryCompare(surface, "linkIndexDirty", false)
     compare(surface.linkIndex[1], 0)
@@ -166,6 +169,7 @@ TestCase {
       itint: "foreground", itexture: "plain", itext: "", ipinned: false, isrc: "" })
     tryCompare(surface, "linkIndexDirty", false)
     compare(surface.linkIndex[9], 2)
+    compare(surface.pickConnector(190, 375), { from: 1, to: 3 })
   }
 
   // The displacement is the pointer's, in screen pixels, wherever it started.
@@ -836,6 +840,7 @@ TestCase {
     for (var pattern of ["Dots", "Grid", "Ruled"])
       for (var zoom of [0.5, 1, 2])
         rows.push({ tag: pattern + "-" + zoom, pattern: pattern, zoom: zoom })
+    rows.push({ tag: "Dots-overview", pattern: "Dots", zoom: 0.2 })
     return rows
   }
 

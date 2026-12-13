@@ -8,6 +8,13 @@ Item {
   readonly property var theme: picture.ctl.theme
   property var area: null
   property real ratio: 1
+  property var strokes: []
+  property var captions: []
+  FontMetrics {
+    id: labelMetrics
+    font.family: picture.theme.fontFamily
+    font.pixelSize: picture.theme.fontBody
+  }
   property string destination: ""
   // Which colours to draw in, and which items to draw around. Both are set by
   // the board just before it asks for a picture: "theme" and an empty crop are
@@ -25,6 +32,56 @@ Item {
   height: area ? Math.ceil((area.maxY - area.minY + 64) * ratio) : 1
   z: -100
 
+  function scaleFor(bounds) {
+    return Math.min(1, 4096 / (bounds.maxX - bounds.minX + 64), 4096 / (bounds.maxY - bounds.minY + 64))
+  }
+
+  // Lay out captions before sizing the surface. The text of a vertical
+  // connector can be wider than both items. A pinned background kept as
+  // scenery in a crop must not bring a caption from outside the selection.
+  function layoutConnectors(frame, bounds) {
+    var lines = [], rows = [], byId = {}, inFrame = {}
+    for (let k = 0; k < frame.length; k++) inFrame[frame[k].id] = true
+    for (let m = 0; m < nodes.count; m++) {
+      const it = nodes.get(m)
+      const hw = it.iw * 0.5, hh = it.ih * 0.5
+      byId[it.iid] = m
+      rows.push({ iid: it.iid, kind: it.kind, ix: it.ix, iy: it.iy, iw: it.iw, ih: it.ih,
+                  hw: hw, hh: hh, cx: it.ix + hw, cy: it.iy + hh })
+    }
+    for (let i = 0; i < edges.count; i++) {
+      const link = edges.get(i)
+      const g = Store.connectorGeometry(rows[byId[link.lfrom]], rows[byId[link.lto]], 9, 2,
+        inFrame[link.lfrom] && inFrame[link.lto] ? link.llabel : "")
+      if (g.visible) lines.push(g)
+    }
+    var labels = Store.connectorLabels(lines, [], labelMetrics, 1, 0, 0, picture.scaleFor(bounds))
+    for (let j = 0; j < labels.length; j++) {
+      const box = labels[j]
+      bounds.minX = Math.min(bounds.minX, box.left)
+      bounds.minY = Math.min(bounds.minY, box.top)
+      bounds.maxX = Math.max(bounds.maxX, box.left + box.w)
+      bounds.maxY = Math.max(bounds.maxY, box.top + box.h)
+    }
+    picture.strokes = lines
+    picture.captions = labels
+  }
+
+  function releaseScene() {
+    nodes.clear()
+    edges.clear()
+    picture.strokes = []
+    picture.captions = []
+    picture.area = null
+    picture.linksPainted = false
+  }
+
+  function complete(success, reason) {
+    capture.stop()
+    picture.releaseScene()
+    picture.finished(success, reason)
+  }
+
   function save(path) {
     // What is drawn and what the frame is put round are two lists: a crop
     // keeps the backgrounds its items were sitting on without being framed
@@ -32,9 +89,11 @@ Item {
     var part = Store.cropRows(Store.itemRows(picture.ctl.items), picture.crop)
     Store.fillItems(nodes, part.draw)
     Store.fillLinks(edges, nodes, Store.linkRows(picture.ctl.links))
-    area = Store.boundsOfRows(part.frame)
-    if (!area) { finished(false, ""); return }
-    ratio = Math.min(1, 4096 / (area.maxX-area.minX+64), 4096 / (area.maxY-area.minY+64))
+    var bounds = Store.boundsOfRows(part.frame)
+    if (!bounds) { picture.complete(false, ""); return }
+    picture.layoutConnectors(part.frame, bounds)
+    ratio = picture.scaleFor(bounds)
+    area = bounds
     destination = path
     linksPainted = false
     toldLoading = false
@@ -171,15 +230,8 @@ Item {
         c.lineWidth = 1.5
         c.lineCap = "butt"
         c.lineJoin = "round"
-        var byId = Store.idIndex(nodes)
-        for (var i = 0; i < edges.count; i++) {
-          var link = edges.get(i)
-          var g = Store.connectorGeometry(nodes.get(byId[link.lfrom]), nodes.get(byId[link.lto]), 9, 2)
-          if (!g.visible) continue
-          c.beginPath(); c.moveTo(g.fromX, g.fromY); c.lineTo((g.leftX + g.rightX) / 2, (g.leftY + g.rightY) / 2); c.stroke()
-          c.beginPath(); c.moveTo(g.toX, g.toY); c.lineTo(g.leftX, g.leftY); c.lineTo(g.rightX, g.rightY)
-          c.closePath(); c.fill()
-        }
+        Store.paintConnectors(c, picture.strokes, 1, 0, 0)
+        Store.paintConnectorLabels(c, picture.captions, renderCtl.sceneTheme, labelMetrics.font.pixelSize)
       }
     }
     // The repeater lives in the foreground layer, as the board's does, so it
@@ -217,8 +269,10 @@ Item {
         capture.stop()
         // Everything has arrived; the grab itself is taken on the next frame,
         // after the scene has caught up with it.
-        if (!picture.grabToImage(function(result) { picture.finished(result.saveToFile(picture.destination), "") }))
-          picture.finished(false, "")
+        if (!picture.grabToImage(function(result) {
+          picture.complete(result.saveToFile(picture.destination), "")
+        }))
+          picture.complete(false, "")
         return
       }
       if (!picture.toldLoading && now - picture.asked >= picture.quietMs) {
@@ -226,8 +280,7 @@ Item {
         picture.stillLoading()
       }
       if (now - picture.progressed >= picture.patienceMs) {
-        capture.stop()
-        picture.finished(false, picture.ctl.t("Pictures took too long to load; PNG not saved"))
+        picture.complete(false, picture.ctl.t("Pictures took too long to load; PNG not saved"))
       }
     }
   }

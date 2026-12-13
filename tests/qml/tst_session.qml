@@ -50,6 +50,7 @@ ShellRoot {
     function fileCommand(action, args) {
       return ["bash", test.dir + "/BoardFiles.sh", action].concat(args)
     }
+    function switchToExisting(path) { return false }
     property var undoStack: []
     property var redoStack: []
     readonly property string boardsDir: test.dir
@@ -84,6 +85,30 @@ ShellRoot {
     function decideConflict() { ctl.decisions += 1 }
   }
   BoardSession { id: session; ctl: ctl }
+  function checkSnapshots() {
+    var file = JSON.parse(test.boardOf(["one", "two", "three"]))
+    file.version = 9
+    file.links = [{from: 1, to: 2, label: "yes"}, {from: 1, to: 3, label: "no"}]
+    var raw = JSON.stringify(file)
+    var edits = [
+      function () { ctl.nextId++ },
+      function () { ctl.items.setProperty(0, "ix", 7) },
+      function () { ctl.items.move(0, 1, 1) },
+      function () { ctl.items.remove(0) },
+      function () { ctl.items.append({ iid: 42, kind: "box" }) },
+      function () { ctl.links.setProperty(0, "llabel", "draft") },
+      function () { ctl.links.move(1, 0, 1) },
+      function () { ctl.links.remove(1) },
+      function () { ctl.links.append({ lfrom: 2, lto: 3, llabel: "" }) }
+    ]
+    for (var i = 0; i < edits.length; ++i) {
+      session.loadBoard(raw, false)
+      test.check(session.unchangedSinceLoad && session.comparisonText() === ctl.fileText(), "fresh snapshot")
+      edits[i]()
+      var mine = session.comparisonText()
+      test.check(mine !== session.lastSavedText && mine === ctl.fileText(), "snapshot sees edit " + i)
+    }
+  }
   Timer {
     interval: 10
     repeat: true
@@ -114,6 +139,9 @@ ShellRoot {
         session.openBoard("a.json")
       } else if (test.stage === 3 && session.boardLoaded) {
         test.check(ctl.items.count === 2 && session.canEdit, "original board reopens")
+        var original = session.lastSavedText
+        test.checkSnapshots()
+        session.loadBoard(original, false)
         test.stage = 4
         session.openBoard("linked/a.json")
       } else if (test.stage === 4 && session.damaged) {

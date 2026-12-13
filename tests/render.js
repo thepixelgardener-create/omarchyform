@@ -31,7 +31,8 @@ const item = (id, kind, x, y, extra) => Object.assign({ id, kind, x, y, w: 220, 
   tint: 'foreground', text: '', pinned: false, src: '' }, extra)
 function boardFile(name, items, links) {
   const file = path.join(dir, name)
-  fs.writeFileSync(file, JSON.stringify({ kind: 'omarchyform.board', version: 5, nextId: items.length + 1, items, links: links || [] }))
+  const version = links && links.some(link => link.label) ? S.FORMAT_VERSION : 5
+  fs.writeFileSync(file, JSON.stringify({ kind: 'omarchyform.board', version, nextId: items.length + 1, items, links: links || [] }))
   return file
 }
 const hex = colour => parseInt(colour.slice(1), 16)
@@ -180,6 +181,28 @@ try {
       assert.equal(pixel(image, 4, 4), hex(dark.background), 'another palette')
       assert.equal(pixel(image, 32 + 110, 32 + 80), hex(dark.fills.urgent), 'and only the item asked for, framed on its own')
       console.log('ok — render: --colors and --only choose the palette and what is in the frame')
+    }
+    {
+      const vertical = boardFile('branch.json', [
+        item(1, 'rect', 0, 0, { w: 80, h: 60 }), item(2, 'rect', 0, 200, { w: 80, h: 60 }),
+        item(3, 'rect', 1000, 0)
+      ], [{ from: 1, to: 2, label: '<b>approved</b> for release' }, { from: 1, to: 3, label: 'no' }])
+      for (const colors of ['light', 'dark', 'mono']) {
+        const out = run(['render', vertical, picture, '--force', '--colors', colors, '--only', '1,2'])
+        assert.equal(out.status, 0, out.raw)
+        const image = read(picture)
+        assert.ok(image.width > 144 && image.width < 600, 'the caption extends beyond the two boxes')
+        assert.equal(image.height, 324, 'the third box and its connector were cropped out')
+        const background = hex(S.EXPORT_PALETTES[colors].background)
+        let ink = 0
+        for (let x = 32; x < image.width / 2 - 20; x++)
+          for (let y = 152; y < 172; y++) if (pixel(image, x, y) !== background) ink++
+        assert.ok(ink > 20, 'letters to the left of the shaft in ' + colors)
+      }
+      const one = run(['render', vertical, picture, '--force', '--only', '1'])
+      assert.equal(one.status, 0, one.raw)
+      assert.deepEqual([one.out.width, one.out.height], [144, 124], 'a label leaves with its other endpoint')
+      console.log('ok — render: connector labels are drawn and framed in each palette and follow --only')
     }
     {
       // Pictures are opened only once the helper has found them fit, as in the

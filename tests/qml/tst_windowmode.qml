@@ -67,7 +67,7 @@ ShellRoot {
         test.stage = 5
       } else if (test.stage === 5 && plugin.activePane.activeBoard) {
         test.surface(true)
-        // The same action the board's W key dispatches, through the real pane.
+        // The same action the board's F11 key dispatches, through the real pane.
         plugin.activePane.toggleWindowMode()
         test.stage = 6
       } else if (test.stage === 6 && plugin.activePane.activeBoard) {
@@ -101,11 +101,37 @@ ShellRoot {
       } else if (test.stage === 12 && plugin.activePane.activeBoard) {
         test.surface(false)
         if (!test.saved(false, false)) return
-        plugin.activePane.addItem("note", 0, 0, { text: "export survives a mode request" })
+        var pane = plugin.activePane
+        pane.addItem("diamond", 160, 300, { text: "Ready?" })
+        pane.addItem("rect", 590, 190, { text: "Ship" })
+        pane.addItem("rect", 590, 410, { text: "Revise" })
+        pane.addLink(1, 2)
+        pane.addLink(1, 3)
+        pane.selectLink(1, 2)
+        pane.beginLinkEdit()
+        pane.commitLinkEdit("yes")
+        pane.selectLink(1, 3)
+        pane.beginSelectionActions()
+        pane.setPaletteQuery("Edit label")
+        pane.runPaletteChoice()
+        test.stage = 121
+      } else if (test.stage === 121 && plugin.activePane.editingLink) {
+        var field = plugin.activePane.activeBoard.Window.window.activeFocusItem
+        test.check(field && field.objectName === "connector-label", "Edit label focuses the field in fullscreen")
+        field.text = "no"
+        plugin.activePane.commitLinkEdit(field.text)
+        plugin.activePane.selectOnly(1)
+        plugin.activePane.nudgeSelected(1, 0)
+        plugin.activePane.selectLink(1, 2)
+        plugin.activePane.beginLinkEdit()
+        plugin.activePane.commitLinkEdit("approved")
+        plugin.activePane.undo()
+        test.check(plugin.activePane.links.get(0).llabel === "yes" && plugin.activePane.links.get(1).llabel === "no",
+                   "undoing a branch edit preserves both labels")
         plugin.activePane.exportPng(Quickshell.env("OMARCHYFORM_TEST_DIR") + "/mode-export.png")
         test.check(plugin.imageBusy, "export started before the surface changes")
         plugin.activePane.toggleWindowMode()
-        test.check(!plugin.windowMode, "W keeps the exporting surface alive")
+        test.check(!plugin.windowMode, "F11 keeps the exporting surface alive")
         test.openWith(true)
         test.check(!plugin.windowMode, "bar settings keep the exporting surface alive")
         test.stage = 13
@@ -118,6 +144,7 @@ ShellRoot {
         test.stage = 14
       } else if (test.stage === 14 && plugin.activePane.activeBoard) {
         test.surface(true)
+        test.check(plugin.activePane.links.get(0).llabel === "yes", "the branch survives a surface switch")
         plugin.close()
         console.log("OMARCHY_TESTS_PASSED")
         Qt.quit()

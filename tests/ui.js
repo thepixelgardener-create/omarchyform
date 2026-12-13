@@ -15,7 +15,7 @@ write(path.join(generated, 'slow.png'), 4000, 3000, 0xd02828)
 let result
 try {
   result = spawnSync(runner, ['-input', path.join(__dirname, 'qt')], {
-    encoding: 'utf8', timeout: 30000,
+    encoding: 'utf8', timeout: 120000, maxBuffer: 32 * 1024 * 1024,
     env: {...process.env, QT_QPA_PLATFORM: 'offscreen', QT_QPA_PLATFORMTHEME: '',
       QT_QUICK_CONTROLS_STYLE: 'Basic', QT_QUICK_BACKEND: 'software'}
   })

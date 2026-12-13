@@ -39,8 +39,9 @@ and committed without `.bak` files in the way. Older flattened backups are
 left untouched; new saves use the mirrored paths to avoid naming collisions. The backup completes before replacement, and saves
 with unchanged contents do not rotate it. Malformed or unsupported board files
 open read-only; no edits or saves are allowed over them. So does a board past
-5,000 items, 20,000 connectors or 32 MB, or one holding a list too long to
-read safely; `validate` below says which. Back it up, sync it,
+5,000 items, 20,000 connectors or 32 MiB, one past the connector label limits
+below, or one holding a list too long to read safely. Use `validate` to see why.
+Back it up, sync it,
 edit it by hand, put it in git — it is your file, and a board that changes while
 it is open is noticed rather than overwritten.
 
@@ -65,8 +66,10 @@ boards. This needs `flock` (util-linux) on the path, alongside the `bash` and
 coreutils the plugin already uses. Older boards are migrated on load: v1 had no ids or
 shapes, v2 stored fixed pastel hexes which are mapped onto theme roles. Version 4 adds
 background pinning, version 5 pasted pictures; older plugin versions open these
-files read-only instead of silently losing that state. Version 8 adds standalone
-line and arrow objects, including their endpoint geometry.
+files read-only instead of silently losing that state. The format depends on
+what you save. A connector label requires version 9, which Omarchyform 0.6
+opens read-only. Clearing the last label returns the board to version 8 for
+standalone lines or arrows, 7 for textures, or 5 otherwise.
 
 A pasted picture is written to `images/` and the item keeps only its file name,
 so a screenshot is not re-encoded into every autosave — and the same picture on
@@ -80,24 +83,33 @@ than drawing an empty frame.
 
 ```json
 {
-  "version": 5,
+  "kind": "omarchyform.board",
+  "version": 9,
   "nextId": 4,
   "items": [
     { "id": 1, "kind": "note", "x": 0, "y": 0, "w": 180, "h": 140,
-      "tint": "foreground", "text": "hello", "pinned": false },
+      "tint": "foreground", "text": "Ready?", "pinned": false },
     { "id": 2, "kind": "ellipse", "x": 300, "y": 0, "w": 160, "h": 110,
-      "tint": "accent", "text": "there", "pinned": false },
+      "tint": "accent", "text": "Ship", "pinned": false },
     { "id": 3, "kind": "image", "x": 0, "y": 200, "w": 360, "h": 203,
       "tint": "foreground", "text": "", "pinned": false,
       "src": "paste-1758801036123.png" }
   ],
-  "links": [ { "from": 1, "to": 2 } ]
+  "links": [ { "from": 1, "to": 2, "label": "yes" } ]
 }
 ```
 
 Connectors reference item ids rather than positions, so they survive
 deletions, reordering and hand-editing. They are directed: `from` and `to`
 decide which end carries the arrowhead, and only one runs between any pair.
+Reversing a connector keeps its optional `label`. The label is plain text on
+one line. Tabs and line breaks become spaces, outer whitespace is trimmed and
+empty labels are omitted. Formats 1 through 8 load with empty labels.
+
+Each label holds up to **64 UTF-16 code units**. Together, the labels can
+hold **1,280,000 UTF-8 bytes**. The reader counts the original strings before
+trimming them or dropping duplicate or dangling links. The separate 32 MiB
+file limit includes JSON escaping.
 
 ## From the command line
 
@@ -110,11 +122,20 @@ Node.js, which the board itself never needs.
 ```bash
 bin/omarchyform new ideas.json --note "First thought" --note "Second"
 bin/omarchyform inspect ideas.json
-echo '[{"op":"add","args":["ellipse",520,0,200,140,"the question","accent"]},
-       {"op":"link","args":[1,3]}]' | bin/omarchyform apply ideas.json -
+echo '[{"op":"add","args":["ellipse",680,0,200,140,"the question","accent"]},
+       {"op":"link","args":[2,3]},
+       {"op":"setLinkLabel","args":[2,3,"asks"]}]' | bin/omarchyform apply ideas.json -
+bin/omarchyform inspect ideas.json --full
 bin/omarchyform validate ideas.json
 bin/omarchyform ops          # what apply accepts, the kinds, the theme roles
 ```
+
+`inspect --full` includes the connectors and any labels. Pass either order
+of an existing pair to `setLinkLabel` to change the text and keep the arrow
+pointing the same way. Pass `""` to clear it. If `validate` warns that labels
+are too long, shorten or clear them in one `apply`. Add `--dry-run` to check
+the result without writing. A non-string label in format 9 is a file error
+and both commands refuse it.
 
 Boards written into `~/.local/share/omarchyform/boards/` appear in the browser
 on `b`. Writing the board that is open is fine too: the board watches its file,
@@ -129,7 +150,7 @@ red, and
 |-|-|
 | Keep the version from disk | what is on screen is lost |
 | Save my changes as a copy | both versions survive, the copy under a name of its own |
-| Replace the version on disk | the one it replaces goes to backups |
+| Replace the version on disk | the one it replaces goes to backups, unless it is larger than 32 MB |
 
 Nothing else resolves it. Leaving the board, closing it, renaming it and the
 autosave timer all leave both versions where they are, and switching boards
@@ -146,7 +167,7 @@ overwrite, and keeps what it replaced.
 ```bash
 bin/omarchyform render ideas.json ideas.png                  # on white
 bin/omarchyform render ideas.json ideas.png --colors dark    # or mono, for print
-bin/omarchyform render ideas.json part.png --only 3,4,7      # just those items
+bin/omarchyform render ideas.json part.png --only 2,3        # both ends of the labeled link
 ```
 
 It is the board's own export scene, the one `ctrl+e` uses, started by

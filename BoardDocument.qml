@@ -70,7 +70,7 @@ Item {
   function restoreVersion(name) { session.restoreVersion(name) }
   function useDisk() { session.useDisk() }
   function replaceDisk() { session.replaceDisk() }
-  function keptAsCopy(name) { session.keptAsCopy(name) }
+  function keptAsCopy(name, savedText, board) { session.keptAsCopy(name, savedText, board) }
 
   // A new board opened straight into a pane: the file is made once it is
   // confirmed missing, the way a board switched to in place is made. Set when
@@ -90,6 +90,10 @@ Item {
   function recheckPictures(names) { doc.workspace.recheckPictures(names) }
   function lockPathFor(relative) { return doc.workspace.lockPathFor(relative) }
   function fileCommand(action, args) { return doc.workspace.fileCommand(action, args) }
+  function switchToExisting(path) {
+    return doc.workspace && typeof doc.workspace.switchDocToExisting === "function"
+      ? doc.workspace.switchDocToExisting(doc, path) : false
+  }
   // What the session says, in the workspace's language.
   function t(text, a, b, c) { return doc.workspace.t(text, a, b, c) }
   function tn(one, other, count, a, b) { return doc.workspace.tn(one, other, count, a, b) }

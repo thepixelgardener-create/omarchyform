@@ -41,8 +41,6 @@ TestCase {
       property int fontBody: 11
       property color muted: "#999999"
       property color canvasBackground: "#111111"
-      readonly property var markupColors: ({ foreground: "#cccccc", accent: "#00ffff",
-                                             urgent: "#ff5555", muted: "#888888" })
       function sp(n) { return n }
       function tintFill(tint, strong) { return ctl.itemFill }
       function tintBorder(tint, strong) { return ctl.itemStroke }
@@ -356,6 +354,13 @@ TestCase {
     subject.kind = "image"
     tryCompare(layer, "active", false)
   }
+  function test_imageDoesNotStartAnInvisibleEditor() {
+    subject.kind = "image"
+    mouseDoubleClickSequence(test, 140, 140, Qt.LeftButton)
+    compare(ctl.editIndex, -1)
+    compare(ctl.undoCount, 0)
+    test_drag()
+  }
   function test_drag() {
     mousePress(test, 140, 140, Qt.LeftButton)
     mouseMove(test, 200, 160, -1, Qt.LeftButton)
@@ -443,6 +448,7 @@ TestCase {
   }
 
   function test_pictureWaitsForItsCheck() {
+    tryVerify(function () { return findChild(subject, "picture-note") === null }, 1000, "ordinary notes have no picture label")
     ctl.pictureStates = { "slow.png": "waiting", "bomb.png": "carries compressed text" }
     subject.kind = "image"
     subject.isrc = "slow.png"
@@ -672,13 +678,61 @@ TestCase {
     keyClick(Qt.Key_Escape)
   }
 
+  function test_emptyNoteLoadsTextOnlyWhenNeeded() {
+    tryVerify(function () { return findChild(subject, "note-text") === null })
+    mouseDoubleClickSequence(test, 140, 140, Qt.LeftButton)
+    var editor = findChild(subject, "note-editor")
+    verify(editor && editor.activeFocus)
+    editor.text = "draft"
+    compare(subject.previewText, "draft")
+    editor.text = ""
+    verify(editor.activeFocus, "deleting the last character keeps the editor")
+    ctl.flushCount = 0
+    keyClick(Qt.Key_Escape)
+    tryVerify(function () { return findChild(subject, "note-text") === null })
+    verify(ctl.flushCount >= 1, "clearing an existing note is saved")
+    model.setProperty(0, "itext", "restored")
+    compare(findChild(subject, "note-text").text, "restored")
+  }
+
+  function test_longPreviewFollowsTheViewAndCaret() {
+    var text = "a line of text\n".repeat(300)
+    ctl.culling = true
+    ctl.camX = -2000
+    model.setProperty(0, "itext", text)
+    tryVerify(function () { return findChild(subject, "note-text") === null })
+    ctl.camX = 0
+    var shown = findChild(subject, "note-text")
+    compare(shown.text, Store.notePreview(text))
+    ctl.editIndex = 0
+    var editor = findChild(subject, "note-editor")
+    compare(editor.text, text)
+    function caretVisible() {
+      var r = editor.cursorRectangle
+      var y = editor.mapToItem(shown, 0, r.y).y
+      return y >= -1 && y + r.height <= shown.height + 1
+    }
+    tryVerify(caretVisible)
+    editor.cursorPosition = 0
+    tryVerify(caretVisible)
+    ctl.camX = -2000
+    editor.cursorPosition = text.length
+    tryVerify(caretVisible)
+    verify(editor.activeFocus)
+    ctl.editIndex = -1
+    tryVerify(function () { return findChild(subject, "note-text") === null })
+    ctl.culling = false
+    compare(findChild(subject, "note-text").text, Store.notePreview(text), "export includes the preview")
+    compare(model.get(0).itext, text)
+  }
+
   // A long stretch with no space in it is wrapped anywhere, by the note and by
   // its editor: looking for a word boundary in it took time growing with the
   // square of its length, long enough on the desktop for the compositor to
   // offer to kill the shell. Ordinary text still wraps at words.
   function test_aLongUnbrokenStretchWrapsAnywhere() {
-    var shown = findChild(subject, "note-text")
     model.setProperty(0, "itext", "a few words")
+    var shown = findChild(subject, "note-text")
     compare(shown.wrapMode, Text.Wrap)
     model.setProperty(0, "itext", "see " + "x".repeat(Store.LONG_RUN))
     compare(shown.wrapMode, Text.WrapAnywhere)
@@ -803,7 +857,7 @@ TestCase {
     model.set(0, {ix:100, iy:100, iw:180, ih:140, itext:text})
     verify(waitForRendering(subject), row.tag + ": the board is still drawing")
 
-    var drawn = subject.previewText
+    var drawn = findChild(subject, "note-text").text
     verify(typeof drawn === "string" && drawn.length > 0, row.tag + ": it rendered something")
 
     compare(drawn, text.slice(0, Store.NOTE_PREVIEW_LIMIT))
@@ -812,7 +866,7 @@ TestCase {
     // And the board is still working afterwards, which is the whole claim.
     model.set(0, {ix:100, iy:100, iw:180, ih:140, itext:"after"})
     verify(waitForRendering(subject))
-    compare(subject.previewText, "after", row.tag + ": the next note draws normally")
+    compare(findChild(subject, "note-text").text, "after", row.tag + ": the next note draws normally")
   }
 
   function test_edit() {

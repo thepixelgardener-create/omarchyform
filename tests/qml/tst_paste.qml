@@ -12,14 +12,24 @@ ShellRoot {
   property double reportedAt: 0
   property string pasteBoard: ""
   property var pasteDoc: null
+  property var labelField: null
+  function findLabel(item) {
+    if (item.objectName === "connector-label") return item
+    for (var i = 0; i < item.children.length; i++) {
+      var found = findLabel(item.children[i])
+      if (found) return found
+    }
+    return null
+  }
   function check(ok, message) {
     if (!ok) { console.error("FAIL: " + message); Qt.quit(); throw new Error(message) }
   }
   Omarchyform { id: plugin }
   FileView { id: disk; blockLoading: true; blockAllReads: true }
-  FileView { id: marker; blockLoading: true; blockAllReads: true; atomicWrites: false }
-  FileView { id: delayed; atomicWrites: false }
-  FileView { id: release; atomicWrites: false }
+  // These are write-only signals. There is deliberately no file on first use.
+  FileView { id: marker; blockLoading: true; blockAllReads: true; atomicWrites: false; printErrors: false }
+  FileView { id: delayed; atomicWrites: false; printErrors: false }
+  FileView { id: release; atomicWrites: false; printErrors: false }
   Timer {
     interval: 50
     repeat: true
@@ -75,6 +85,40 @@ ShellRoot {
         test.check(plugin.activePane.items.count === 2, "the delayed paste does not land on the returned board")
         if (plugin.activePane.failureText === "") return
         test.check(plugin.activePane.failureText === "Board changed; paste again", "the old paste is rejected after the round trip")
+
+        // A new connector can have the same endpoints, document and field.
+        // Reopening the editor must not revive the first paste request.
+        var pane = plugin.activePane
+        pane.clearFailure()
+        var a = pane.items.get(0).iid, b = pane.items.get(1).iid
+        pane.addLink(a, b)
+        pane.selectLink(a, b)
+        pane.beginLinkEdit()
+        test.labelField = test.findLabel(pane.activeBoard)
+        test.check(test.labelField && test.labelField.takesPaste, "the label field accepts a paste")
+        pane.pasteInto(test.labelField)
+        pane.removeLink()
+        pane.addLink(a, b)
+        pane.selectLink(a, b)
+        pane.beginLinkEdit()
+        test.stage = 43
+      } else if (test.stage === 43 && plugin.activePane.failureText !== "") {
+        test.check(test.labelField.takesPaste && test.labelField.text === "", "the old paste missed the replacement")
+        test.check(plugin.activePane.failureText.indexOf("Stopped typing") === 0, "the stale field was rejected")
+        test.labelField.text = "a".repeat(60)
+        test.labelField.cursorPosition = 60
+        plugin.activePane.pasteInto(test.labelField)
+        test.stage = 44
+      } else if (test.stage === 44 && plugin.activePane.failureText === "Too long to paste here") {
+        test.check(test.labelField.text === "a".repeat(60), "an overlength label paste is refused whole")
+        test.labelField.selectAll()
+        plugin.activePane.pasteInto(test.labelField)
+        test.stage = 45
+      } else if (test.stage === 45 && test.labelField.text === "delayed-paste") {
+        test.check(plugin.activePane.failureText === "", "a successful retry clears the paste error")
+        plugin.activePane.commitLinkEdit(test.labelField.text)
+        test.check(plugin.activePane.selectedLink.label === "delayed-paste", "the retried paste commits")
+        plugin.activePane.removeLink()
 
         // And what the board does when the clipboard does not answer. The stub
         // refuses while this marker exists, so the failure arrives the way a

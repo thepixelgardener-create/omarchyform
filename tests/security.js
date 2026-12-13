@@ -104,7 +104,10 @@ assert.ok(fs.existsSync(path.join(root, 'kit/LICENSE')) && fs.existsSync(path.jo
   'the kit carries its licence and the revision it was copied from')
 for (const file of kitFiles) {
   const source = fs.readFileSync(path.join(root, file), 'utf8')
-  if (file.endsWith('.qml')) assert.deepEqual(qmlPolicy(source), [], file)
+  if (file.endsWith('.qml')) {
+    assert.deepEqual(qmlPolicy(source), [], file)
+    assert.deepEqual(dropPolicy(source), [], file)
+  }
   assert.equal((source.match(/textFormat: Text\.(StyledText|RichText|MarkdownText)/g) || []).length, 0,
     `${file}: the kit draws plain text only`)
   assert.ok(!/\b(TextInput|TextEdit)\s*\{/.test(source), `${file}: typing goes through LineField`)
@@ -114,6 +117,15 @@ for (const file of kitFiles) {
   assert.ok(!/\b(Process|execDetached|Quickshell\.exec)\b/.test(code), `${file}: runs a process`)
   for (const line of source.split('\n').filter(l => /^\s*import\s/.test(l)))
     assert.ok(/^\s*import\s+(QtQuick[\w.]*|"[^"]*")(\s+as\s+\w+)?\s*$/.test(line), `${file}: imports ${line.trim()}`)
+  // The vendored kit may only hold JSON.parse in Util.qml's two unused helpers;
+  // any caller or any other JSON.parse in kit/ requires upstream replacement.
+  if (file !== 'kit/Theme/Util.qml') assert.deepEqual(bareParse(source, false), [], file)
+  else assert.equal(bareParse(source, false).length, 2, 'kit/Theme/Util.qml JSON.parse inventory changed')
+}
+for (const file of [...runtimeFiles, ...kitFiles]) {
+  if (file === 'kit/Theme/Util.qml') continue
+  assert.doesNotMatch(fs.readFileSync(path.join(root, file), 'utf8'), /\b(cloneJson|parseModuleJson)\s*\(/,
+    `${file}: do not call kit/Theme/Util.qml's unguarded JSON.parse helpers`)
 }
 
 // Qt's own paste reads everything a clipboard's owner sends before anything
@@ -286,7 +298,7 @@ assert.ok(fs.readFileSync(path.join(root, 'Omarchyform.qml'), 'utf8').includes('
 {
   const scene = fs.readFileSync(path.join(root, 'BoardRender.qml'), 'utf8')
   assert.ok(scene.includes('    function imagePath(name) {\n' + renderGate + '\n    }'), 'and the gate in a picture drawn without the shell')
-  assert.match(scene, /function pictureState\(name\) \{\n\s*if \(!Store\.imageIsValid\(name\) \|\| render\.job === null\) return "missing"\n\s*var found = render\.job\.pictures\[name\]\n\s*return typeof found === "string" \? found : "could not be checked"/,
+  assert.match(scene, /function pictureState\(name\) \{\n\s*if \(!Store\.imageIsValid\(name\) \|\| render\.job === null\) return "missing"\n\s*var found = Object\.prototype\.hasOwnProperty\.call\(render\.job\.pictures, name\) \? render\.job\.pictures\[name\] : null\n\s*return typeof found === "string" \? found : "could not be checked"/,
     'which clears only what the command line was told is fit')
   const cli = fs.readFileSync(path.join(root, 'bin/omarchyform'), 'utf8')
   assert.match(cli, /const pictures = checkedPictures\(rows, imagesDir\)/, 'and the command line asks checkimages before it starts the scene')
@@ -317,11 +329,12 @@ function calls(source, fn) {
 }
 const reviewedArguments = [
   'BoardExchange.qml: "read", [path]',
+  'BoardExchange.qml: "discardimages", [exchange.discardDir].concat(batch)',
   'BoardExchange.qml: "unbundleimage", [exchange.ctl.imagesDir, bytes.path, "shared-" + Date.now() + "-" + exchange.sharing.at]',
   'BoardExchange.qml: "imagebudget", [exchange.ctl.imagesDir]',
   'BoardExchange.qml: "bundleimages", [exchange.ctl.imagesDir, String(exchange.bundleBudget)].concat(exchange.snapshot.names)',
-  'BoardExchange.qml: "clipimage", [exchange.ctl.imagesDir, "paste-" + Date.now()]',
-  'BoardExchange.qml: "publish", [exchange.ctl.boardsDir, exchange.baseName, output.path]',
+  'BoardExchange.qml: "clipimage", [target.imagesDir, "paste-" + Date.now()]',
+  'BoardExchange.qml: "publish", [exchange.ctl.boardsDir, exchange.baseName, output.path, exchange.ctl.versionsDir || ""]',
   'BoardExchange.qml: "export", [output.path, exchange.snapshot.destination, exchange.ctl.dataDir]',
   'BoardExchange.qml: "clipcopyimage", [exchange.ctl.imagesDir, only.isrc]',
   'BoardExchange.qml: "clipcopy", []',
@@ -338,12 +351,12 @@ const reviewedArguments = [
   'BoardSession.qml: "restore", [session.ctl.boardPath, session.ctl.versionsPathFor(session.ctl.currentBoard), name, session.ctl.backupPathFor(session.ctl.currentBoard), session.ctl.lockPathFor(session.ctl.currentBoard), session.revision, session.ctl.boardsDir, session.ctl.backupsDir, session.ctl.versionsDir]',
   'BoardPane.qml: "export", [root.dataDir + "/.image-export.png", path, root.dataDir]',
   'BoardSession.qml: "snapshot", [session.ctl.boardPath, session.ctl.lockPathFor(session.ctl.currentBoard), session.ctl.boardsDir]',
-  'BoardSession.qml: "filesize", [session.ctl.boardPath]',
+  'BoardSession.qml: "peek", [session.ctl.boardPath, session.ctl.boardsDir]',
   'BoardSession.qml: "check", [session.ctl.boardsDir, session.ctl.currentBoard]',
   'Omarchyform.qml: "checkimages", [root.imagesDir]',
   'Omarchyform.qml: "private", [root.dataDir, root.boardsDir, root.backupsDir, root.trashDir, root.imagesDir, root.locksDir, root.versionsDir]',
   'bin/omarchyform: "revision", [path.resolve(file)]',
-  'bin/omarchyform: "commit", [target, aside(target, "backup"), aside(target, "lock"), expected === undefined ? "-" : expected, "", "", versions, versionsRoot, "spaced"], text',
+  'bin/omarchyform: "commit", [target, aside(target, "backup"), aside(target, "lock"), expected === undefined ? "-" : expected, "", "", versions, versionsRoot, fresh ? "fresh" : "spaced"], text',
   'bin/omarchyform: "private", [LIBRARY, staging]',
   // The two programs a picture starts. Neither is handed a board's path or
   // name: the helper gets the pictures folder, with the names on stdin, and
@@ -390,9 +403,9 @@ const privateProcess = fs.readFileSync(path.join(root, 'BoardFileProcess.qml'), 
 assert.match(privateProcess, /\["python3", request\.activeCommand\[1\]\.replace/, 'native arguments contain only the helper path')
 assert.match(privateProcess, /worker\.write\(request\.activeCommand\[2\]/, 'operation and names travel on stdin')
 for (const [file, ids] of Object.entries({
-  'BoardPersistence.qml': ['commit'], 'BoardSession.qml': ['diskRead', 'diskSize', 'pathCheck', 'versionList', 'versionSwap'],
+  'BoardPersistence.qml': ['commit'], 'BoardSession.qml': ['diskRead', 'diskPeek', 'pathCheck', 'versionList', 'versionSwap'],
   'BoardLibrary.qml': ['mkdirProc', 'moveProc', 'trashProc', 'restoreProc', 'purgeProc'],
-  'BoardExchange.qml': ['reading', 'publish'], 'BoardPane.qml': ['imagePublish'],
+  'BoardExchange.qml': ['reading', 'publish', 'discardImages'], 'BoardPane.qml': ['imagePublish'],
   'Omarchyform.qml': ['initProc']
 })) {
   const source = fs.readFileSync(path.join(root, file), 'utf8')

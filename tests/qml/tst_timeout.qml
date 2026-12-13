@@ -38,11 +38,17 @@ ShellRoot {
     }
   }
   Process {
-    id: feed
-    command: ["sh", "-c", 'sleep 0.2; printf previous > "$1"', "feed", test.dir + "/slow.json"]
+    id: holdLock
+    command: ["python3", "-c",
+      'import fcntl, sys, time\nf = open(sys.argv[1], "a+b")\nfcntl.flock(f, fcntl.LOCK_EX)\nprint("locked", flush=True)\ntime.sleep(0.25)\n',
+      test.dir + "/slow.json.lock"]
+    stdout: SplitParser {
+      onRead: function(line) {
+        if (line.trim() === "locked") test.check(writer.save(test.dir + "/slow.json", "first"), "slow save starts")
+      }
+    }
   }
   Component.onCompleted: {
-    test.check(writer.save(dir + "/slow.json", "first"), "slow save starts")
-    feed.running = true
+    holdLock.running = true
   }
 }

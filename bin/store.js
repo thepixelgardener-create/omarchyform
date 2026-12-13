@@ -38,7 +38,11 @@ class RowModel {
   }
   get count() { return this.rows.length }
   get(i) { return this.rows[i] }
-  append(row) { this.rows.push(Object.assign({}, row)) }
+  append(row) {
+    if (Array.isArray(row)) {
+      for (const entry of row) this.rows.push(Object.assign({}, entry))
+    } else this.rows.push(Object.assign({}, row))
+  }
   clear() { this.rows = [] }
   remove(i) { this.rows.splice(i, 1) }
   setProperty(i, role, value) { this.rows[i][role] = value }

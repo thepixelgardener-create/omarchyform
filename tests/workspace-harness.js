@@ -49,21 +49,34 @@ function makeDocument(workspace, board, Store) {
     lastSavedCount: 0, lastSavedText: '', loadedText: '', saveError: '', damageReason: '',
     // The conflict state the QML declares, mirrored here: an undeclared
     // property reads as undefined, which is not what a string property does.
-    conflict: false, resolving: '', createWhenLoaded: false,
-    revision: '', forceNextSave: false, diskReading: false, waitingSince: 0,
+    conflict: false, resolving: '', createWhenLoaded: false, freshBoard: false, emptyAllowed: false,
+    revision: '', forceNextSave: false, waitingSince: 0,
     filling: null, openedShare: 0, changedWhileOpening: false,
     versions: [], pendingRestore: '', restoredTo: '' }
   Object.defineProperty(session, 'opening', { get: () => session.filling !== null })
+  // Mirror the ListModel and nextId signals that expire the untouched
+  // document's snapshot. The Qt suite checks the real signals.
+  for (const model of [items, links]) {
+    for (const method of ['append', 'clear', 'remove', 'move', 'setProperty']) {
+      const change = model[method].bind(model)
+      model[method] = (...args) => { session.unchangedSinceLoad = false; return change(...args) }
+    }
+  }
+  let nextId = doc.nextId
+  Object.defineProperty(doc, 'nextId', {
+    get: () => nextId,
+    set(value) { if (nextId !== value) session.unchangedSinceLoad = false; nextId = value }
+  })
   // The binding BoardSession.qml declares, term for term.
   Object.defineProperty(session, 'canEdit', {
     get: () => session.boardLoaded && !session.damaged && session.pendingBoard === null && !session.diskReading
   })
   const writes = []
   const persistence = { busy: false, contents: '',
-    save(path, text, backup, root, backupRoot, lock, expected, versions, versionsRoot, keepAlways) {
+    save(path, text, backup, root, backupRoot, lock, expected, versions, versionsRoot, keepAlways, freshCreate) {
       this.busy = true
       this.contents = text
-      writes.push({ path, text, expected, versions, versionsRoot, keepAlways })
+      writes.push({ path, text, expected, versions, versionsRoot, keepAlways, freshCreate: freshCreate === true })
     } }
   // The two helper processes behind a board's earlier versions. A test
   // answers one by calling its onExited the way the QML's handler does.
@@ -84,7 +97,24 @@ function makeDocument(workspace, board, Store) {
   Object.defineProperty(doc, 'boardTitle', { get: () => Store.displayName({ path: doc.currentBoard, dir: false }) })
   forward(doc, () => workspace, ['autosaveMs', 'stateReady', 'boardsDir', 'backupsDir', 'versionsDir', 'library'])
   forward(doc, () => session, ['versions', 'versionsLoading'])
+  // Keep the real requestDisk, including the snapshot it takes before the
+  // read. Only the helper's reply is supplied by the test.
+  const diskRead = {
+    get running() { return false },
+    set running(start) {
+      if (start) session.acceptDisk(this.board, this.localText, this.resolve, 'rev-fresh\n' + session.diskText)
+    }
+  }
+  const diskPeek = { running: false, board: '', stale: false, path: '',
+    again: false, againStale: '', command: null }
+  const diskPeekBytes = { text: '' }
+  let forcedDiskReading = false
+  Object.defineProperty(session, 'diskReading', {
+    get: () => forcedDiskReading || diskRead.running || (diskPeek.running && diskPeek.stale) || diskPeek.againStale !== '',
+    set: value => { forcedDiskReading = value === true }
+  })
   const context = vm.createContext({ doc, session, persistence, Store, versionList, versionSwap,
+    diskRead, diskPeek, diskPeekBytes,
     itemModel: items, linkModel: links, Date, Qt: { callLater(f) { f() } },
     saveTimer: { running: false, stop() {}, restart() {} },
     // A slice left over waits here until a test runs it (session.fillMore).
@@ -93,17 +123,45 @@ function makeDocument(workspace, board, Store) {
   // A signal is a function to call in QML; the harness's own stands in for it.
   doc.edited = doc.edited.bind(doc)
   loadFunctions(session, sources.session, context)
-  // Two of the session's functions reach for a FileView and a Process. What
-  // they fetch is what matters here, so they fetch it from the test instead.
+  const peekExitedMatch = sources.session.match(/id: diskPeek\n[\s\S]*?onExited: function\s*\(code\) \{\n([\s\S]*?)^    }$/m)
+  const runPeekExited = vm.runInContext(`(function(code) {${peekExitedMatch[1]}})`, context)
+  // Two of the session's functions reach for Processes. What they fetch is
+  // what matters here, so they fetch it from the test instead.
   session.diskText = ''
+  session.diskRevision = null
   session.readDisk = () => session.diskText
-  // How big the helper says the file is: the text's length, unless a test
-  // says otherwise to stand for a file too large to have been read.
+  // How big the helper says the file is (or a non-zero exit code to simulate a
+  // helper failure or non-regular file): the text's length by default.
   session.diskBytes = null
-  session.measureDisk = () => session.measuredDisk(doc.currentBoard,
-    session.diskBytes === null ? session.diskText.length : session.diskBytes)
-  session.requestDisk = resolve => session.acceptDisk(doc.currentBoard,
-    doc.fileText(), resolve, 'rev-fresh\n' + session.diskText)
+  session.diskCode = null
+  session.deferPeek = false
+  session.diskPeek = diskPeek
+  const realPeekDisk = session.peekDisk
+  function answerPeek(code, payload) {
+    diskPeek.running = false
+    diskPeekBytes.text = payload === undefined ? '' : payload
+    runPeekExited(code)
+  }
+  function formatPeek(raw, revision) {
+    const rev = revision !== undefined && revision !== null ? revision : (raw === '' ? '' : 'rev-peek')
+    return rev === '' && raw === '' ? '' : `${rev}\n${raw}`
+  }
+  session.finishPeek = (code, raw, revision) => {
+    assert.equal(diskPeek.running, true, 'a peek is in flight')
+    if (code === undefined) {
+      if (session.diskCode !== null && session.diskCode !== 0) { answerPeek(session.diskCode, ''); return }
+      const bytes = session.diskBytes === null ? session.diskText.length : session.diskBytes
+      if (bytes > Store.MAX_BOARD_BYTES) { answerPeek(5, ''); return }
+      const body = session.readDisk()
+      answerPeek(0, formatPeek(body, session.diskRevision))
+      return
+    }
+    answerPeek(code, code === 0 ? formatPeek(raw === undefined ? '' : raw, revision) : '')
+  }
+  session.peekDisk = (stale, path) => {
+    realPeekDisk(stale, path)
+    if (!session.deferPeek && diskPeek.running) session.finishPeek()
+  }
   let revisions = 0
   return { doc, session, persistence, items, links, writes, versionList, versionSwap,
     complete() {
@@ -124,6 +182,7 @@ function makeDocument(workspace, board, Store) {
 // One view, with the camera, selection and modes the QML pane starts with.
 function makePane(workspace, exchange, Store) {
   const root = { workspace, doc: null, selectedIndex: -1, editIndex: -1, linkingFrom: -1, gluingFrom: -1, cursorId: -1,
+    selectedLink: null, returnItemId: -1, editingLink: false,
     camX: 0, camY: 0, zoom: 1, activeBoard: null, markedIds: [], guides: [], showPinned: false, arranging: false,
     finding: false, findQuery: '', findCount: 0, imageQueue: [], leaving: false,
     menuVisible: false, zoomMenuVisible: false, menuIndex: 0, helpVisible: false,
@@ -148,6 +207,7 @@ function makePane(workspace, exchange, Store) {
       if (value === shown) return
       shown = value
       root.docSerial += 1
+      root.clearLink()
     }
   })
   Object.defineProperty(root, 'nextId', { get: () => root.doc ? root.doc.nextId : 1 })
@@ -163,7 +223,7 @@ function makePane(workspace, exchange, Store) {
   // BoardPane.qml's binding of the same name.
   Object.defineProperty(root, 'opening', { get: () => root.doc !== null && root.doc.opening })
   forward(root, () => workspace, ['opened', 'stateReady', 'step', 'showGrid', 'canvasPattern', 'library',
-    'dataDir', 'boardsDir', 'imagesDir', 'split'])
+    'dataDir', 'boardsDir', 'imagesDir', 'versionsDir', 'split'])
   Object.defineProperty(root, 'active', { get: () => workspace.activePane === root })
   Object.defineProperty(root, 'browsing', { get: () => root.active && workspace.library.showing })
   // Mirrors the QML binding of the same name: the harness loads functions, not
@@ -172,7 +232,9 @@ function makePane(workspace, exchange, Store) {
   Object.defineProperty(root, 'findNeedle', { get: () => root.findQuery.toLowerCase() })
   Object.defineProperty(root, 'paletteMatches', { get: () => !root.paletteVisible ? []
     : root.paletteGroup === 'versions' ? Store.versionChoices(root.doc.versions, root.paletteQuery, Date.now())
-    : Store.matchCommands(root.paletteQuery, root.paletteScope, root.paletteGroup) })
+    : root.paletteGroup === 'connections' ? Store.filterConnections(
+        Store.connectionChoices(root.items, root.links, root.idAt(root.selectedIndex), root.tv), root.paletteQuery)
+    : Store.matchCommands(root.paletteQuery, root.paletteScope, root.paletteGroup, root.tv, root.selectedLink) })
   Object.defineProperty(root, 'exchangeBusy', { get: () => !!exchange.busy })
   // The binding the failure timer runs on, which the QML declares and this
   // harness would otherwise not have. Same shape as the original, so a change
@@ -232,7 +294,8 @@ function controller() {
     // The file dialog belongs to the desktop; what the controller does with it
     // is ask for one, which is the part worth watching here.
     choose(action) { exchange.chosen.push(action) },
-    copyItems(indices) { exchange.copied.push(Array.from(indices)) },
+    copyItems(pane, indices) { exchange.copied.push(Array.from(indices)) },
+    copyLabel(pane, text) { exchange.copied.push(text) },
     saveCopy(text, name) { exchange.copies.push({ text, name }); return true },
     // Its signals, as Omarchyform.qml answers them.
     finished(message, kind) { workspace.activePane.flash(message, kind) },
@@ -258,6 +321,9 @@ function controller() {
   workspace.paneSlots = [first, second]
   workspace.panes = [first, second]
   workspace.activePane = first
+  workspace.exchangePane = first
+  workspace.exchangeDocSerial = 0
+  Object.defineProperty(workspace, 'exchangeIdle', { get: () => !exchange.busy && !exchange.dialogOpen })
   // Every document the workspace makes, with the handles a test drives it by.
   const made = new Map()
   const documentComponent = { createObject(parent, props) {
@@ -330,6 +396,10 @@ function controller() {
   loadFunctions(workspace, sources.workspace, workspaceContext)
   const checked = sources.workspace.match(/id: pictureCheck\n[\s\S]*?onExited: function \(code\) \{ (.*) \}$/m)
   const pictureExited = vm.runInContext(`(function(code) {${checked[1]}})`, workspaceContext)
+  const createdMatch = sources.workspace.match(/id: boardExchange\n[\s\S]*?onCreated: function\(path, editFirst\) \{\n([\s\S]*?)^    }$/m)
+  const exchangeCreated = vm.runInContext(`(function(path, editFirst) {${createdMatch[1]}})`, workspaceContext)
+  exchange.createdNote = ''
+  exchange.emitCreated = (path, editFirst) => exchangeCreated(path, editFirst)
   return { root: first, second, doc: opened.doc, workspace, session: opened.session, library,
     // The library's helper processes, for what it asks of them.
     libraryProcs: { moveProc, trashProc, restoreProc, purgeProc },

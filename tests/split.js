@@ -122,6 +122,63 @@ function addNotes(c, pane, n) {
 }
 
 {
+  // Both panes remember pairs, not list indices or a direction. A change to
+  // an earlier row must never retarget the next edit.
+  const c = controller(), a = c.root, b = c.second
+  const text = JSON.stringify({ version: 9, nextId: 5,
+    items: [1, 2, 3, 4].map(id => ({ id, kind: 'note', x: id * 200, y: 0, w: 100, h: 100, text: '' })),
+    links: [{ from: 1, to: 2 }, { from: 3, to: 2, label: 'old' }] })
+  c.session.loadBoard(text, false)
+  a.selectOnly(3)
+  a.selectLink(2, 3)
+  a.beginLinkEdit()
+  a.toggleSplit('side-by-side')
+  assert.equal(a.editingLink, false, 'giving the other pane the keyboard discards the draft')
+  assert.equal(a.selectedLink.label, 'old')
+  assert.equal(b.selectedLink, null)
+  b.selectLink(1, 2)
+  b.removeLink()
+  c.complete()
+  assert.equal(a.selectedLink.from, 3, 'still selected after the row moved')
+  b.selectLink(3, 2)
+  b.reverseLink()
+  c.complete()
+  assert.equal(a.selectedLink.from, 2)
+  b.beginLinkEdit()
+  b.commitLinkEdit('new')
+  c.complete()
+  assert.equal(a.selectedLink.label, 'new')
+  b.selectOnly(3)
+  b.removeTargets()
+  c.complete()
+  assert.equal(a.returnItemId, -1, 'the previous item is gone')
+  assert.equal(a.selectedLink.label, 'new', 'both endpoints remain')
+  b.selectOnly(1)
+  b.removeTargets()
+  c.complete()
+  assert.equal(a.selectedLink, null, 'deleting an endpoint releases the connector in the other pane')
+  b.undo()
+  c.complete()
+  assert.equal(a.selectedLink, null, 'undo restores only the model')
+  assert.deepEqual(c.store.linkRows(c.links), [{ from: 2, to: 3, label: 'new' }])
+
+  a.selectLink(2, 3)
+  b.selectLink(2, 3)
+  b.beginLinkEdit()
+  b.openBoard('b.json')
+  assert.equal(b.selectedLink, null)
+  assert.equal(b.editingLink, false)
+  c.of(b.doc).session.loadBoard(text, false)
+  b.selectLink(2, 3)
+  b.beginLinkEdit()
+  b.commitLinkEdit('independent')
+  c.of(b.doc).complete()
+  assert.equal(b.selectedLink.label, 'independent')
+  assert.equal(a.selectedLink.label, 'new', 'the same ids on different boards are unrelated')
+  console.log('ok — split: selected connectors follow shared edits and stay local on separate boards')
+}
+
+{
   // A board nobody else is showing switches in place, through the session's
   // own switch: it saves first and waits for a write in flight.
   const c = controller()
@@ -577,4 +634,61 @@ function closeOther(c) {
   assert.equal(b.currentBoard, 'c.json')
   assert.notEqual(a.doc, b.doc)
   console.log('ok — split: a delayed open cannot follow a document to a different path')
+}
+{
+  // Red-team #3 & #9: leavePane settles pointer edits before leaving, and closing
+  // an importing pane never binds the hidden pane or orphans a document.
+  const c = controller(), a = c.root, b = c.second
+  a.toggleSplit('side-by-side'); b.openBoard('b.json')
+  b.addItem('note', 0, 0)
+  b.addItem('note', 100, 0) // queued behind busy save
+  b.beginPointerEdit()
+  b.items.setProperty(0, 'ix', 500)
+  const docB = c.of(b.doc)
+  docB.complete() // blocked by pointerOwner
+  assert.equal(docB.writes.length, 1)
+  c.workspace.activate(a)
+  c.workspace.closeSplit()
+  assert.equal(docB.doc.pointerOwner, null, 'closeSplit settles pointer gesture before flushing')
+  assert.equal(docB.writes.length, 2, 'accepted edits flushed before closing pane')
+  assert.equal(JSON.parse(docB.writes[1].text).items.length, 2)
+  assert.ok(c.workspace.pendingLeave)
+  docB.complete(); c.workspace.retryLeave()
+  assert.equal(b.doc, null)
+
+  // Closing the pane that started an import does not bind the hidden pane or leak a document.
+  a.toggleSplit('side-by-side'); b.openBoard('b.json')
+  c.workspace.exchangePane = b
+  c.workspace.exchangeDocSerial = b.docSerial
+  c.exchange.busy = true
+  c.workspace.activate(a)
+  c.workspace.closeSplit()
+  if (c.of(b.doc).persistence.busy) { c.of(b.doc).complete(); c.workspace.retryLeave() }
+  assert.equal(b.doc, null)
+  assert.equal(c.workspace.documents.length, 1)
+  c.exchange.emitCreated('imported.json', false)
+  c.exchange.busy = false
+  assert.equal(b.doc, null, 'hidden pane is never bound on late import completion')
+  assert.equal(c.workspace.documents.length, 1, 'no orphan document created')
+  assert.match(a.statusText, /Board imported/, 'active pane receives the import notice')
+  a.toggleSplit('side-by-side')
+  assert.equal(c.workspace.documents.length, 1, 're-splitting leaves no orphaned documents')
+
+  // Red-team sign-off #3: delayed switch queued behind a save joins an existing document
+  // if another pane opened that path meanwhile, instead of creating duplicate documents.
+  b.openBoard('b.json')
+  if (c.of(b.doc).persistence.busy) c.of(b.doc).complete()
+  a.addItem('note', 0, 0) // starts save on a.json
+  const docA = c.of(a.doc)
+  a.openBoard('c.json') // queued as pendingBoard on docA
+  assert.ok(docA.session.pendingBoard)
+  b.openBoard('c.json') // pane B opens c.json first
+  if (c.of(b.doc).persistence.busy) c.of(b.doc).complete()
+  const docC = b.doc
+  assert.equal(docC.currentBoard, 'c.json')
+  docA.complete() // docA finishes saving a.json and drains pendingBoard -> c.json
+  assert.equal(a.doc, docC, 'pane A joins pane B\'s existing document for c.json')
+  assert.equal(docA.doc.destroyed, true, 'retired document is destroyed')
+  assert.equal(c.workspace.documents.filter(d => d.currentBoard === 'c.json').length, 1, 'never duplicate documents for one path')
+  console.log('ok — split: pointer flush on leave, closing importing pane, and delayed switch deduplication')
 }

@@ -114,6 +114,9 @@ breaks, and the middle button does not paste the primary selection.
 | `s` | Cycle the shape, or the selected line’s style |
 | `x` | Connect: `x` on one, `tab` or `hjkl` to the other, `x` again |
 | `x` on a connected pair | Turn that connector round, or remove it — the line in the header says which |
+| `.` → **Connections…** | Choose an incoming or outgoing connector on this item |
+| `.` on a connector | Edit its label, reverse it or remove it |
+| `delete` / `backspace` on a connector | Remove just the connector |
 | `X` | Remove every connector on this item at once |
 | `u` / `ctrl+r` | Undo / redo |
 | `ctrl+n` | New board, already waiting for the first note |
@@ -122,7 +125,7 @@ breaks, and the middle button does not paste the primary selection.
 | `ctrl+o` | Open a board file from anywhere |
 | `ctrl+shift+s` | Save a copy of this board somewhere else |
 | `ctrl+e` | Export a PNG — the whole board, or just what is marked |
-| `enter` / `i` | Type in the selected note |
+| `enter` / `i` | Type in the selected note or edit the selected connector’s label |
 | `esc` | Stop typing, drop the marks, then close the board |
 | `h` `j` `k` `l` | Move the selection to the nearest note that way |
 | `H` `J` `K` `L` | Push the selected note around |
@@ -213,6 +216,10 @@ Backspace to return to all commands; Escape closes the command list.
 
 ## Connectors
 
+Use `x` for a straight arrow that follows two items and can carry a label.
+Choose [a standalone arrow](#standalone-lines-and-arrows) with `z` when you
+want to move its ends by hand, change its style or leave one end free.
+
 Select one item, press `x`, click the other item or move to it with `tab` or
 `h` `j` `k` `l`, and press `x` again. A dashed line follows the selection while
 you choose, and the line in the header says what the second `x` will do
@@ -235,10 +242,36 @@ already has one changes the one that is there rather than adding a second:
 `Esc` cancels while you are choosing: nothing on the board changes, and the
 board is not saved. Every one of the three outcomes can be undone with `u`.
 
-That is how a single connector is removed: select the item it starts at, press
-`x`, select the item it ends at, press `x`. `X` is the bulk answer — it removes
-every connector on the selected item at once, in both directions, in one undo
-step. There is no way to click a connector itself; they are drawn, not selected.
+### Label or change one arrow
+
+For a decision, draw two connectors from “Ready?” to “Ship” and “Revise”.
+Double-click the first arrow, type “yes” in the header and press `enter`.
+Label the second “no”. Move either box and its label follows the arrow.
+
+- **Pick an arrow** by clicking its line, head or label. With the keyboard,
+  select either item, press `.` and choose **Connections…**. Type part of the
+  other item's name or the label, move with the arrows or `tab` and press
+  `enter`. This also works for hidden connectors and read-only boards.
+- **Edit the label** with `enter` or `i`. Press `enter` to save, or save an
+  empty field to clear the label. `esc`, clicking outside or switching panes
+  discards the draft. With the arrow selected, `ctrl+c` or `super+c` copies
+  its label as plain text.
+- **Reverse or remove** the selected arrow with `.` or a right-click.
+  Reversing keeps its label. `delete` and `backspace` remove just this arrow.
+  To remove every connector on an item in one undo step, select the item
+  and press `X`.
+- **Return to the previous item** with `esc`. `tab` or `hjkl` continues from
+  that item, or from the start of the arrow if there was no selection.
+
+Labels are one line, up to 64 UTF-16 units. Most letters use one unit and
+many emoji use two or more. The board allows 1,280,000 UTF-8 bytes of labels.
+When labels overlap, the selected connector gets priority. **Connections…**
+keeps every label available, even when the canvas or a PNG has room for only
+some of them. A marked PNG includes a label when both ends are in the frame.
+
+Saving a label uses [board format 9](files.md). Omarchyform 0.6 opens it
+read-only. Clearing the last label lets the next save use the earlier format
+required by the remaining items.
 
 ## Pictures of a board
 
@@ -312,7 +345,7 @@ long enough to open that the bar waits with it. Adding, duplicating or
 connecting past a limit is refused with a message; deleting, and turning a
 connector round, still work. A board over a limit, written by something else,
 opens read-only and empty with the reason, and its file is left as it is;
-`bin/omarchyform validate` names the limit, and its `remove` and `setText`
+`bin/omarchyform validate` names the limit, and `remove`, `setText` and `setLinkLabel`
 bring the board back under ([the command line](files.md)).
 
 ### Two at once
@@ -375,8 +408,8 @@ Coming in, a file over 32 MB is refused by its size before it is read, a picture
 over 32 MB or a set of them over 16 MB is refused from the length of the text
 rather than by decoding it, and a board that carries a picture this cannot read
 is refused whole: nothing is imported, the file you were given is untouched, and
-you are told which. Pictures that had already landed from that attempt stay in
-`images/` unreferenced, in the same way a picture whose item you deleted does.
+you are told which. Any pictures that had already landed during that aborted
+attempt are removed from `images/` automatically.
 A board with no `images` key at all — every board written before this, and every
 copy saved without its pictures — imports the same way, as one that carried
 nothing: its notes, shapes and connectors arrive, and a picture item arrives as
@@ -430,10 +463,11 @@ file-type caches in that same data directory, when their tools are installed.
 
 It checks all three before writing any, and refuses rather than overwriting
 anything it did not put there: a file someone else owns at one of those paths,
-or one of its own that you have since edited. Both cases print what was found
-and exit non-zero; `--force` replaces the file once you have decided that is
-what you want. `--uninstall` removes them under the same rule. Nothing outside
-your home is touched, and it never needs `sudo`.
+or one of its own at the same, unknown, or newer entry version that you have
+since edited (older managed entry versions upgrade automatically). Both cases
+print what was found and exit non-zero; `--force` replaces the file once you
+have decided that is what you want. `--uninstall` removes them under the same
+rule. Nothing outside your home is touched, and it never needs `sudo`.
 
 ## Saving
 
@@ -513,10 +547,10 @@ deleted from a note, stays in the file, so any edit is enough to remove it. The
 backup of the version before that save keeps it until the save after. A copy
 saved to share never included it.
 
-A board with standalone lines or arrows is format version 8, which releases
-before 0.6.0 open read-only. A board with item textures (and no lines) is
-format version 7, which Omarchyform 0.4.6 and older open read-only rather than
-lose the textures. Any other board is version 5.
+The next save uses the lowest format that keeps the drawing intact. Connector
+labels require version 9, standalone lines or arrows version 8 and item
+textures version 7. Other boards use version 5. A release too old to read the
+format opens the board read-only.
 
 ## It looks like Omarchy, because it asks Omarchy
 
