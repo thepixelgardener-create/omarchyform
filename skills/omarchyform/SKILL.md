@@ -4,7 +4,7 @@ description: >
   Building, reading and changing Omarchyform boards from the command line, with
   no window and no display — `omarchyform new`, `inspect`, `apply`, `validate`,
   `ops`, `render`. Use when asked to make a board, a canvas, a mind map or a diagram of
-  notes on this machine, to add notes or connectors to an existing board, to
+  notes on this machine, to add notes or label connectors on an existing board, to
   read what is on one, or to check a board file that looks wrong. Triggers:
   omarchyform, make me a board, sketch this out as a board, mind map, add a
   note to my board, what is on this board, connect these ideas, board file,
@@ -48,8 +48,9 @@ Everything after that is `apply`, which takes a list of operations as JSON on
 stdin or in a file:
 
 ```
-echo '[{"op":"add","args":["ellipse",520,0,200,140,"the question","accent"]},
-       {"op":"link","args":[1,3]}]' | omarchyform apply ideas.json -
+echo '[{"op":"add","args":["ellipse",680,0,200,140,"the question","accent"]},
+       {"op":"link","args":[2,3]},
+       {"op":"setLinkLabel","args":[2,3,"asks"]}]' | omarchyform apply ideas.json -
 ```
 
 The answer names what each operation did, including the id of anything added,
@@ -59,6 +60,19 @@ without writing. `--out` writes somewhere else and leaves the original.
 Run `omarchyform ops` for the current list rather than trusting this one: it
 prints the same table `apply` dispatches through, along with the kinds, the
 theme roles and the minimum item size.
+
+## Labeling a connector
+
+`link` creates an arrow between two items. Repeating the pair leaves it
+alone. Reversing the pair turns the arrow around and keeps its label.
+`setLinkLabel` takes the two ids in either order and a string. It preserves
+direction and requires an existing connector. Use `""` to clear the label,
+or `unlink` to remove the connector. Standalone arrows are separate items.
+
+Use short text such as “yes” or “no” with room at each arrow's midpoint.
+Tabs and line breaks turn into spaces and outer whitespace is trimmed.
+A non-empty label requires format 9, which Omarchyform 0.6 opens read-only.
+Clearing the last label restores the format required by the remaining items.
 
 ## The full manual
 
@@ -86,9 +100,9 @@ tinting everything defeats it.
 ## Reading one
 
 `inspect` answers with the counts, the bounds, a tally of kinds, and every
-item's id, kind and text. `--full` adds geometry and the connectors, which is
-most of the bytes and rarely what the question was. Read the text back to the
-person rather than the JSON.
+item's id, kind and text. Use `inspect board.json --full` to see geometry
+and `connectors`, including `from`, `to` and any non-empty `label`.
+Read the text back to the person in their own words.
 
 ## When a board looks wrong
 
@@ -105,6 +119,12 @@ refuse text that long, `add` and `link` refuse past the counts (`ops` lists
 32 MB. The command line still reads such a board: shorten the note with
 `setText`, or `remove` items, to bring it back.
 
+`ops` also lists `maximumLinkLabelLength` (64 UTF-16 code units per label
+before trimming) and `maximumLinkLabelBytes` (1,280,000 UTF-8 bytes in
+total). If `validate` warns about either limit, shorten or clear labels
+in one `apply`. Check with `--dry-run` first. A non-string label in format 9
+is a file error and both commands refuse it.
+
 A board reported as **newer than this understands** is not a broken one. It was
 written by a later Omarchyform and the board itself opens it read-only rather
 than losing what it cannot represent. Do not offer to repair or rewrite it; say
@@ -118,7 +138,8 @@ more than a third of the board tinted. Those catch most of it.
 
 Then look: `omarchyform render ideas.json ideas.png` draws the board to a PNG
 you can open, on white unless `--colors dark` or `mono` says otherwise, and
-`--only 3,4,7` frames just those items. If you did not look, say so rather
+`--only 3,4,7` frames just those items. Include both ends of a connector
+to keep its label. If you did not look, say so rather
 than claiming it looks good.
 
 ## What this cannot do

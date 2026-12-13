@@ -50,8 +50,24 @@ If the board will not write when you close it, the run says so and exits
 non-zero rather than sitting there. `npm run test:hold` is what holds that
 behaviour in place.
 
-Run it once per window mode. `w` switches between fullscreen and windowed
+Run it once per window mode. `F11` switches between fullscreen and windowed
 without losing your place.
+
+## Connector editing
+
+1. Click the connector's line and then its head. Check the direction. Drag
+   from the same spot with the left button to mark items, with the right to
+   pan. Right-click a foreground item where it covers the line and check
+   that the item gets the click.
+2. Double-click the connector and save “yes” with the check mark. Reopen
+   it, change the text and click outside. Check that “yes” remains and no
+   new note appeared. Try a real input method and record it separately.
+3. Draw a second branch and label it “no”. Move and resize the destination.
+   At 20%, 100% and 400%, check which label goes with which branch. Select
+   the hidden one through **Connections…** if they overlap.
+4. Right-click one arrow, reverse it, then remove it. Undo each change.
+   Reopen the board and check both branches in the PNG. Repeat using only
+   the [keyboard controls](guide.md#label-or-change-one-arrow).
 
 ## What to check
 

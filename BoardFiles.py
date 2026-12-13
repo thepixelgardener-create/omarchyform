@@ -129,7 +129,17 @@ def parents(path):
 @contextmanager
 def locked(path):
     parents(path)
-    with open(path, 'a+b') as lock:
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENXIO, errno.EISDIR):
+            refuse()
+        raise
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(fd)
+        refuse()
+    with os.fdopen(fd, 'a+b') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -168,18 +178,35 @@ VERSION_NAME = re.compile(r'^\d{8}-\d{6}\.json$')
 VERSION_STAMP = '%Y%m%d-%H%M%S'
 VERSION_GAP_SECONDS = 600
 MAX_VERSIONS = 40
+MAX_VERSIONS_LISTED = 200
 MAX_VERSION_BYTES = 2 * MAX_BOARD_BYTES
 
 
+def parse_version_time(name):
+    if not VERSION_NAME.match(name):
+        return None
+    try:
+        return datetime.datetime.strptime(name[:15], VERSION_STAMP).replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
 def versions_in(folder):
-    # Oldest first. Only plain files named the way this names them: a link or
+    # Oldest first. Only plain files named with valid timestamps: a link or
     # anything else someone put there is not a version.
     try:
-        names = sorted(name for name in os.listdir(folder) if VERSION_NAME.match(name))
+        names = sorted(name for name in os.listdir(folder) if parse_version_time(name) is not None)
     except OSError:
         return []
-    return [name for name in names
-            if not os.path.islink(os.path.join(folder, name)) and os.path.isfile(os.path.join(folder, name))]
+    out = []
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            if stat.S_ISREG(os.lstat(path).st_mode):
+                out.append(name)
+        except OSError:
+            pass
+    return out
 
 
 def same_bytes(original, info, other):
@@ -232,14 +259,15 @@ def keep_version(original, info, folder, root, always, fresh=False):
         utc = datetime.timezone.utc
         now = datetime.datetime.now(utc)
         if names:
-            newest = datetime.datetime.strptime(names[-1][:15], VERSION_STAMP).replace(tzinfo=utc)
-            if not always and 0 <= (now - newest).total_seconds() < VERSION_GAP_SECONDS:
-                return
-            if same_bytes(original, info, os.path.join(folder, names[-1])):
-                return
-            # Names sort by time. A clock put back must not file a newer
-            # version behind an older one.
-            now = max(now, newest + datetime.timedelta(seconds=1))
+            newest = parse_version_time(names[-1])
+            if newest is not None:
+                if not always and 0 <= (now - newest).total_seconds() < VERSION_GAP_SECONDS:
+                    return
+                if same_bytes(original, info, os.path.join(folder, names[-1])):
+                    return
+                # Names sort by time. A clock put back must not file a newer
+                # version behind an older one.
+                now = max(now, newest + datetime.timedelta(seconds=1))
         os.makedirs(folder, mode=0o700, exist_ok=True)
         with temporary(folder) as staged:
             original.seek(0)
@@ -247,10 +275,10 @@ def keep_version(original, info, folder, root, always, fresh=False):
                 bounded(original, copy)
             os.replace(staged, os.path.join(folder, now.strftime(VERSION_STAMP) + '.json'))
         names = versions_in(folder)
-        sizes = {name: os.stat(os.path.join(folder, name)).st_size for name in names}
+        sizes = {name: os.lstat(os.path.join(folder, name)).st_size for name in names}
         while len(names) > 1 and (len(names) > MAX_VERSIONS or sum(sizes[name] for name in names) > MAX_VERSION_BYTES):
             os.unlink(os.path.join(folder, names.pop(0)))
-    except (OSError, SystemExit, ValueError):
+    except (OSError, SystemExit, ValueError, OverflowError):
         pass
 
 
@@ -379,7 +407,27 @@ def run(op, args, source):
     elif op == 'read':
         sys.stdout.buffer.write(read_bounded(args[0]))
     elif op == 'filesize':
-        sys.stdout.write(str(os.stat(args[0]).st_size if os.path.isfile(args[0]) else 0))
+        try:
+            info = os.lstat(args[0])
+        except FileNotFoundError:
+            sys.stdout.write('0')
+            return
+        if not stat.S_ISREG(info.st_mode):
+            refuse()
+        sys.stdout.write(str(info.st_size))
+    elif op == 'peek':
+        board, root = args
+        under(board, root)
+        original, info = open_plain(board, missing_ok=True)
+        if original is None:
+            return
+        with original:
+            if info.st_size > MAX_BOARD_BYTES:
+                refuse(5)
+            data = io.BytesIO()
+            bounded(original, data)
+            sys.stdout.buffer.write(revision_of(info).encode('utf-8') + b'\n')
+            sys.stdout.buffer.write(data.getvalue())
     elif op == 'check':
         # Opening asks what saving does (replace_board): something there that
         # is not a plain file is refused, as a link is, so it cannot open as a
@@ -432,14 +480,17 @@ def run(op, args, source):
                     remaining -= len(block)
             fits(staged)
             replace_board(staged, board, backup, lock, expected, versions, versions_root,
-                          version_mode == 'always', expected == '')
+                          version_mode == 'always', version_mode == 'fresh')
     elif op == 'versions':
         # A board's earlier versions, newest first: each one's name and size.
         folder, root = args
-        if os.path.isdir(folder):
+        if os.path.isdir(folder) and not os.path.islink(folder):
             under(folder, root)
-            for name in reversed(versions_in(folder)):
-                sys.stdout.write(f'{name}\t{os.stat(os.path.join(folder, name)).st_size}\n')
+            for name in list(reversed(versions_in(folder)))[:MAX_VERSIONS_LISTED]:
+                try:
+                    sys.stdout.write(f'{name}\t{os.lstat(os.path.join(folder, name)).st_size}\n')
+                except OSError:
+                    pass
     elif op == 'restore':
         # An earlier version put back as the board, under the lock and only
         # onto the revision the caller read, as a save is. The board as it is
@@ -516,36 +567,97 @@ def run(op, args, source):
         except (OSError, SystemExit):
             pass
     elif op == 'publish':
-        root, name, staged = args
+        import shutil
+        root, name, staged = args[:3]
+        versions_root = args[3] if len(args) > 3 else ''
         if '/' in name:
             refuse()
         confined(root, name + '.json')
-        if not os.path.isfile(staged) or os.path.islink(staged):
-            refuse()
-        os.chmod(staged, 0o600)
-        number = 1
-        while True:
-            candidate = name + (f'-{number}' if number > 1 else '') + '.json'
+        original, info = open_plain(staged)
+        with original:
+            if info.st_size > MAX_BOARD_BYTES:
+                refuse(5)
+            os.chmod(staged, 0o600)
+            number = 1
+            while True:
+                candidate = name + (f'-{number}' if number > 1 else '') + '.json'
+                target = os.path.join(root, candidate)
+                try:
+                    os.link(staged, target, follow_symlinks=False)
+                    break
+                except FileExistsError:
+                    number += 1
+                except OSError as error:
+                    if error.errno != errno.EXDEV:
+                        raise
+                    # Staging and boards may live on separate filesystems: copy
+                    # privately beside the destination and rename without overwrite.
+                    with temporary(root, '.omarchyform-publish-') as tmp:
+                        original.seek(0)
+                        with open(tmp, 'wb') as copy:
+                            bounded(original, copy)
+                        os.chmod(tmp, 0o600)
+                        try:
+                            move_new(tmp, target)
+                            break
+                        except FileExistsError:
+                            number += 1
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass
+        if versions_root:
             try:
-                os.link(staged, os.path.join(root, candidate), follow_symlinks=False)
-                break
-            except FileExistsError:
-                number += 1
-        os.unlink(staged)
+                stale_versions = os.path.join(versions_root, 'v1', candidate)
+                under(stale_versions, versions_root)
+                if os.path.isdir(stale_versions) and not os.path.islink(stale_versions):
+                    shutil.rmtree(stale_versions)
+            except (OSError, SystemExit):
+                pass
         sys.stdout.write(candidate)
     elif op == 'export':
         import shutil
-        staged, destination, root = args
-        resolved, private = os.path.realpath(destination), os.path.realpath(root)
-        if os.path.islink(destination) or resolved == private or resolved.startswith(private + '/'):
+        staged, destination = args[:2]
+        roots = [r for r in args[2:] if r]
+        if not roots or os.path.islink(destination):
             refuse()
+        if os.path.lexists(destination) and not os.path.isfile(destination):
+            refuse()
+        resolved = os.path.realpath(destination)
+        protected = []
+        for root in roots:
+            protected.append(os.path.realpath(root))
+            for sub in ('boards', 'backups', 'trash', 'images', 'locks', 'versions'):
+                child = os.path.join(root, sub)
+                if os.path.lexists(child):
+                    protected.append(os.path.realpath(child))
+        for private in protected:
+            if resolved == private or resolved.startswith(private + '/'):
+                refuse()
         original, _ = open_plain(staged)
         with original:
             with temporary(os.path.dirname(destination) or '.', '.omarchyform-export-') as tmp:
                 with open(tmp, 'wb') as copy:
                     shutil.copyfileobj(original, copy)
                 os.replace(tmp, destination)
-        os.unlink(staged)
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass
+    elif op == 'discardimages':
+        root = args[0]
+        if not os.path.isdir(root):
+            refuse()
+        for name in args[1:]:
+            if not name or '/' in name or name in ('.', '..'):
+                continue
+            try:
+                target = confined(root, name)
+                info = os.lstat(target)
+                if stat.S_ISREG(info.st_mode):
+                    os.unlink(target)
+            except (OSError, SystemExit):
+                pass
     else:
         refuse(2)
 
@@ -567,7 +679,8 @@ def main():
         refuse(2)
     op = field()
     count = int(field())
-    if not 0 <= count <= 32:
+    limit = 130 if op == 'discardimages' else 32
+    if not 0 <= count <= limit:
         refuse(2)
     args = [field() for _ in range(count)]
     run(op, args, stream)

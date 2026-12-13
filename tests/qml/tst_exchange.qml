@@ -20,6 +20,12 @@ ShellRoot {
   // in two and a half seconds; this is where that would be caught.
   property string lastKind: ""
   property bool lastFailed: false
+  readonly property var labelFailures: [
+    ["malformed-label", "That file is not a supported board"],
+    ["one-past-label-length", "That board has a connector label longer than 64 characters"],
+    ["one-past-label-bytes", "That board has more than 1,280,000 bytes of connector labels"]
+  ]
+  property int labelCase: 0
   function check(condition, message) {
     if (!condition) { console.error("FAIL: " + message); Qt.quit(); throw new Error(message) }
   }
@@ -52,6 +58,7 @@ ShellRoot {
     readonly property string dataDir: test.dir + "/data"
     readonly property string boardsDir: ctl.dataDir + "/boards"
     readonly property string imagesDir: ctl.dataDir + "/images"
+    readonly property string versionsDir: ctl.dataDir + "/versions"
     property var activeBoard: null
     ListModel { id: items }
     ListModel { id: links }
@@ -129,9 +136,33 @@ ShellRoot {
         test.check(test.importedBoard === "", "and nothing was imported")
         test.check(test.read(ctl.boardsDir + "/overlong.json") === "", "or published")
 
+        test.lastMessage = ""
+        test.stage = 32
+        exchange.importPath(test.dir + "/" + test.labelFailures[0][0] + ".omarchyform.json")
+      } else if (test.stage === 32 && test.lastMessage !== "" && !exchange.busy) {
+        var failed = test.labelFailures[test.labelCase]
+        test.check(test.lastFailed && test.lastKind === "board" && test.lastMessage === failed[1], test.lastMessage)
+        test.check(test.importedBoard === "" && test.read(ctl.boardsDir + "/" + failed[0] + ".json") === "",
+                   "no board published for " + failed[0])
+        test.lastMessage = ""
+        test.labelCase++
+        if (test.labelCase < test.labelFailures.length) {
+          exchange.importPath(test.dir + "/" + test.labelFailures[test.labelCase][0] + ".omarchyform.json")
+        } else {
+          // A good board exactly at both limits after all three refusals.
+          test.stage = 33
+          exchange.importPath(test.dir + "/max-links-labeled.omarchyform.json")
+        }
+      } else if (test.stage === 33 && test.importedBoard !== "" && !exchange.busy) {
+        var dense = Store.readFile(test.read(ctl.boardsDir + "/" + test.importedBoard))
+        test.check(dense.links.length === Store.MAX_LINKS && Store.boardLimit(dense) === "", "full board imported")
+        test.check(dense.links[0].label.length === 64 && dense.links[dense.links.length - 1].label.length === 64,
+                   "the first and last labels survive")
+
         // One that carries no pictures but names one this library has. It
         // arrives, but the name does not: it would show this library's picture.
         test.lastMessage = ""
+        test.importedBoard = ""
         test.stage = 31
         exchange.importPath(test.dir + "/foreign.omarchyform.json")
       } else if (test.stage === 31 && test.importedBoard !== "" && !exchange.busy) {
@@ -171,7 +202,10 @@ ShellRoot {
         // Out again, from a board that names a picture this library has.
         items.append({iid: 1, kind: "image", ix: 0, iy: 0, iw: 100, ih: 100,
                       itint: "foreground", itext: "", ipinned: false, isrc: "pic.png"})
-        ctl.nextId = 2
+        items.append({iid: 2, kind: "note", ix: 500, iy: 0, iw: 100, ih: 100,
+                      itint: "foreground", itext: "Ship", ipinned: false, isrc: ""})
+        links.append({lfrom: 1, lto: 2, llabel: "yes <ok> 🚀"})
+        ctl.nextId = 3
         test.lastMessage = ""
         test.stage = 5
         exchange.exportJson(test.dir + "/out.omarchyform.json")
@@ -179,13 +213,14 @@ ShellRoot {
         // of the library: the board it was taken from is left behind, its
         // picture is deleted, and something else is typed onto it.
         ctl.currentBoard = "somewhere-else.json"
-        items.append({iid: 2, kind: "note", ix: 500, iy: 0, iw: 100, ih: 100,
-                      itint: "foreground", itext: "after the snapshot", ipinned: false, isrc: ""})
+        items.setProperty(1, "itext", "after the snapshot")
+        links.clear()
         items.remove(0)
-        ctl.nextId = 3
       } else if (test.stage === 5 && test.lastMessage !== "" && !exchange.busy) {
-        var copy = JSON.parse(test.read(test.dir + "/out.omarchyform.json"))
-        test.check(copy.items.length === 1, "the copy is the board as it was, not as it became")
+        var copy = Store.parseJson(test.read(test.dir + "/out.omarchyform.json"))
+        test.check(copy.items.length === 2 && copy.items[1].text === "Ship", "the copy keeps the snapshot")
+        test.check(copy.version === 9 && copy.links.length === 1 && copy.links[0].label === "yes <ok> 🚀",
+                   "the exported label comes from the snapshot")
         test.check(copy.items[0].src === "pic.png", "the copy still names its picture")
         test.check(copy.images !== undefined && copy.images["pic.png"] === test.pixels,
                    "and carries the bytes of it")
@@ -202,8 +237,11 @@ ShellRoot {
         test.stage = 51
         exchange.importPath(test.dir + "/out.omarchyform.json")
       } else if (test.stage === 51 && test.importedBoard !== "" && !exchange.busy) {
-        var back = JSON.parse(test.read(ctl.boardsDir + "/" + test.importedBoard))
-        test.check(back.items.length === 1, "the board comes back whole")
+        var back = Store.parseJson(test.read(ctl.boardsDir + "/" + test.importedBoard))
+        test.check(back.items.length === 2, "the board comes back whole")
+        test.check(back.version === 9 && back.links.length === 1 && back.links[0].from === 1
+                   && back.links[0].to === 2 && back.links[0].label === "yes <ok> 🚀",
+                   "the directed label comes back with the picture")
         test.check(back.images === undefined, "with its bytes in the pictures folder")
         test.check(back.items[0].src !== "pic.png", "under a name that was free: " + back.items[0].src)
         test.check(test.read(ctl.imagesDir + "/" + back.items[0].src) === test.read(test.dir + "/raw-pixels"),

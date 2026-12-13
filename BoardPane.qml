@@ -76,6 +76,11 @@ Item {
     return lookup
   }
   property int editIndex: -1      // -1 means normal mode: every key is a command
+  // The pane holds a plain value, never a ListModel row. Re-resolve the pair
+  // before acting since another pane can change both row and direction.
+  property var selectedLink: null
+  property int returnItemId: -1
+  property bool editingLink: false
   property int linkingFrom: -1    // id of the first end while connecting
   property int gluingFrom: -1     // id of what z started on, while gluing
   // What pressing z again would do with what it started on and the item the
@@ -247,12 +252,17 @@ Item {
   }
 
   function copySelection() {
+    if (root.selectedLink) {
+      if (root.selectedLink.label === "") root.flash(root.t("nothing written on it to copy"))
+      else root.workspace.exchange.copyLabel(root, root.selectedLink.label)
+      return
+    }
     var t = root.targets()
     if (t.length === 0) { root.flash(root.t("nothing selected to copy")); return }
-    root.workspace.exchange.copyItems(t)
+    root.workspace.exchange.copyItems(root, t)
   }
 
-  function pasteClipboard() { root.workspace.exchange.paste() }
+  function pasteClipboard() { root.workspace.exchange.paste(root) }
   // The paste keys of a field being typed in, read through the clipboard
   // helper's limit rather than by Qt: see BoardExchange.pasteInto.
   function pasteInto(field) { root.workspace.exchange.pasteInto(root, field) }
@@ -350,6 +360,7 @@ Item {
     return {
       opened: root.opened, helpVisible: root.helpVisible, active: root.active,
       browserVisible: root.browsing, finding: root.finding,
+      editingLink: root.editingLink, selectedLink: root.selectedLink,
       saveError: root.saveError, trashIndexError: root.library.trashIndexError,
       diskChanged: root.diskChanged, damaged: root.damaged,
       failureText: root.failureText,
@@ -500,6 +511,7 @@ Item {
   }
 
   function markAll() {
+    root.clearLink()
     var m = []
     for (var i = 0; i < root.items.count; i++) {
       var n = root.items.get(i)
@@ -513,6 +525,7 @@ Item {
   // The marquee hands back world coordinates, so a mark survives a pan or a
   // zoom that happens mid-drag. Additive keeps what was already marked.
   function markInRect(x0, y0, x1, y1, additive) {
+    root.clearLink()
     var ids = Store.idsInRect(root.items,
                               Math.min(x0, x1), Math.min(y0, y1),
                               Math.max(x0, x1), Math.max(y0, y1))
@@ -562,6 +575,7 @@ Item {
   }
 
   function togglePinnedSelection() {
+    root.clearLink()
     root.showPinned = !root.showPinned
     root.markedIds = []
     root.selectedIndex = -1
@@ -579,23 +593,45 @@ Item {
   function toScreenY(wy) { return wy * root.zoom + root.camY }
 
   // --------------------------------------------------------------------- undo
-  function snapshot() {
-    return { items: Store.itemRows(root.items), links: Store.linkRows(root.links), nextId: root.nextId }
+  function snapshot(existingLinks) {
+    var links = existingLinks || Store.linkRows(root.links), bytes = 0
+    for (let i = 0; i < links.length; i++)
+      if (links[i].label) bytes += Store.utf8Bytes(links[i].label)
+    return { items: Store.itemRows(root.items), links: links, nextId: root.nextId, labelBytes: bytes }
+  }
+
+  // The board held for redo can be bigger than the one just popped. Charge
+  // both stacks every time, using each snapshot's cost measured once above.
+  // Drop the farthest steps first and keep at least the immediate undo/redo.
+  function keepSteps(undo, redo) {
+    var bytes = 0, links = 0
+    var steps = undo.concat(redo)
+    for (let i = 0; i < steps.length; i++) {
+      bytes += steps[i].labelBytes
+      links += steps[i].links.length
+    }
+    while ((bytes > 8 * 1024 * 1024 || links > Store.MAX_LINKS * 10) && undo.length + redo.length > 1) {
+      const old = undo.length >= redo.length ? undo.shift() : redo.shift()
+      bytes -= old.labelBytes
+      links -= old.links.length
+    }
+    root.doc.undoStack = undo
+    root.doc.redoStack = redo
   }
 
   // An edit is starting: the board as it was goes on the undo stack.
-  function pushUndo() {
+  function pushUndo(existingLinks) {
     if (!root.boardLoaded) return
     if (root.doc.pointerOwner) root.doc.pointerOwner.finishPointerEdit(true)
     var s = root.doc.undoStack.slice()
-    s.push(root.snapshot())
+    s.push(root.snapshot(existingLinks))
     // A snapshot holds the whole board, so depth has to give way as boards
     // grow: a hundred steps of three thousand items is twenty-four megabytes
-    // held in the shell. Ten steps of a large board, a hundred of a small one.
-    var maxSteps = Math.min(100, Math.max(10, Math.floor(20000 / Math.max(1, root.items.count))))
+    // held in the shell. A dense graph has more connectors than items.
+    var largest = Math.max(1, root.items.count, root.links.count)
+    var maxSteps = Math.min(100, Math.max(10, Math.floor(20000 / largest)))
     while (s.length > maxSteps) s.shift()
-    root.doc.undoStack = s
-    root.doc.redoStack = []   // a new edit drops the redo branch
+    root.keepSteps(s, [])   // a new edit drops the redo branch
   }
 
   property var pointerEdit: null
@@ -642,6 +678,7 @@ Item {
 
   function restore(snap) {
     if (!root.canEdit) return
+    root.clearLink()
     root.markedIds = []
     Store.fillItems(root.items, snap.items)
     Store.fillLinks(root.links, root.items, snap.links)
@@ -655,31 +692,20 @@ Item {
     if (!root.library.showing) root.focusKeys()
   }
 
-  function undo() {
+  function stepHistory(forward) {
     if (!root.canEdit) return
-    if (root.doc.undoStack.length === 0) return
-    var from = root.doc.undoStack.slice()
-    var to = root.doc.redoStack.slice()
+    var from = (forward ? root.doc.redoStack : root.doc.undoStack).slice()
+    if (from.length === 0) return
+    var to = (forward ? root.doc.undoStack : root.doc.redoStack).slice()
     to.push(root.snapshot())
     var target = from.pop()
-    root.doc.undoStack = from
-    root.doc.redoStack = to
+    if (forward) root.keepSteps(to, from)
+    else root.keepSteps(from, to)
     root.restore(target)
     root.save(true)
   }
-
-  function redo() {
-    if (!root.canEdit) return
-    if (root.doc.redoStack.length === 0) return
-    var from = root.doc.redoStack.slice()
-    var to = root.doc.undoStack.slice()
-    to.push(root.snapshot())
-    var target = from.pop()
-    root.doc.redoStack = from
-    root.doc.undoStack = to
-    root.restore(target)
-    root.save(true)
-  }
+  function undo() { root.stepHistory(false) }
+  function redo() { root.stepHistory(true) }
 
   // -------------------------------------------------------------------- items
   // Build the complete item before publishing it to the model.
@@ -689,6 +715,7 @@ Item {
     // A board past the cap could not be opened again (Store.boardLimit), so
     // it is not built in the first place.
     if (root.items.count >= Store.MAX_ITEMS) { root.flash(root.tv(Store.FULL_ITEMS)); return }
+    root.clearLink()
     root.showPinned = false
     root.markedIds = []
     root.pushUndo()
@@ -726,6 +753,7 @@ Item {
 
   function removeTargets() {
     if (!root.canEdit) return
+    if (root.selectedLink) { root.removeLink(); return }
     root.removeAt(root.targets())
   }
 
@@ -737,6 +765,7 @@ Item {
   property int menuIndex: 0
 
   function toggleMenu() {
+    root.cancelLinkEdit()
     root.menuVisible = !root.menuVisible
     root.zoomMenuVisible = false
     root.menuIndex = 0
@@ -805,9 +834,9 @@ Item {
     root.flash(root.t("Canvas colour: %1", root.tv(colour)))
   }
 
-  function showHelp() { root.helpVisible = true }
+  function showHelp() { root.cancelLinkEdit(); root.helpVisible = true }
 
-  function toggleHelp() { root.helpVisible = !root.helpVisible }
+  function toggleHelp() { root.cancelLinkEdit(); root.helpVisible = !root.helpVisible }
 
   // ------------------------------------------------------------- the palette
   // Every command by name. The keys are fast once they are in your hands and
@@ -818,20 +847,24 @@ Item {
   property bool paletteVisible: false
   property string paletteQuery: ""
   property int paletteIndex: 0
-  // "all" is every command; "selection" is the ones that act on what is
-  // selected, which is what a menu of actions for it offers.
+  // "all" is every command. "selection" and "link" limit the list to
+  // actions for the current item selection or the current connector.
   property string paletteScope: "all"
   // A family of commands the list is showing by itself, or "" for all of them.
   property string paletteGroup: ""
 
-  // The versions family is not in the table: its members are the versions
-  // this board has, asked for when the family is opened.
+  // Reuse the connection rows as the query changes. The model scan runs
+  // only while this group is open, never in the middle of loading a board.
+  readonly property var connectionRows: root.paletteVisible && root.paletteGroup === "connections" && root.boardLoaded
+    ? Store.connectionChoices(root.items, root.links, root.idAt(root.selectedIndex), root.tv) : []
   readonly property var paletteMatches: !root.paletteVisible ? []
+    : root.paletteGroup === "connections" ? Store.filterConnections(root.connectionRows, root.paletteQuery)
     : root.paletteGroup === "versions" ? Store.versionChoices(root.doc.versions, root.paletteQuery, Date.now(), root.tv)
-    : Store.matchCommands(root.paletteQuery, root.paletteScope, root.paletteGroup, root.tv)
+    : Store.matchCommands(root.paletteQuery, root.paletteScope, root.paletteGroup, root.tv, root.selectedLink)
   // What the list says when it is empty: nothing answers what was typed, or,
   // for versions, why there are none to show.
-  readonly property string paletteEmpty: root.paletteGroup !== "versions" || root.paletteQuery !== "" ? root.t("nothing goes by that")
+  readonly property string paletteEmpty: root.paletteGroup === "connections" && root.paletteQuery === "" ? root.t("no connectors on this item")
+    : root.paletteGroup !== "versions" || root.paletteQuery !== "" ? root.t("nothing goes by that")
     : root.doc.versionsLoading ? root.t("looking…")
     : root.t("none yet · one is kept as the board is saved, at most every ten minutes")
   // How many rows the panel draws. The rest are still there to be typed at.
@@ -841,7 +874,7 @@ Item {
   // menu of actions rather than a second list to keep in step with the first:
   // it is the one table, filtered, dispatched the same way.
   function beginSelectionActions() {
-    if (!root.canEdit) return
+    if (root.selectedLink) { root.beginPalette("link"); return }
     if (root.targets().length === 0 && !(root.selected() && root.selected().ipinned)) {
       root.flash(root.t("nothing selected · space marks the one under the cursor"))
       return
@@ -851,8 +884,11 @@ Item {
 
   function beginPalette(scope) {
     if (!root.boardLoaded && !root.damaged) return
-    root.paletteScope = scope === "selection" ? "selection" : "all"
-    root.stopEditing()
+    root.paletteScope = scope === "link" || scope === "selection" ? scope : "all"
+    // Inspecting a connector must not write a board or report an edit
+    // to the pane looking at the same document.
+    if (root.editIndex >= 0) root.stopEditing()
+    root.cancelLinkEdit()
     root.menuVisible = false
     root.paletteVisible = true
     root.paletteGroup = ""
@@ -872,6 +908,10 @@ Item {
   // nothing typed goes back to every command.
   function openGroup(group) {
     if (Store.groupTitle(group) === "") return
+    if (group === "connections" && !root.commandReady("connections")) {
+      root.flash(root.commandExcuse("connections"))
+      return
+    }
     if (!root.paletteVisible) root.beginPalette("all")
     if (!root.paletteVisible) return
     if (group === "versions") root.doc.listVersions()
@@ -907,6 +947,8 @@ Item {
   // functions already refuses politely on its own, but a command run from a
   // list that then appears to do nothing teaches the wrong thing about it.
   function commandReady(needs) {
+    if (needs === "connections") return root.boardLoaded && root.selected() !== null
+    if (needs === "link") return root.canEdit && !!root.selectedLink
     if (needs === "conflict") return root.diskChanged
     if (needs === "edit") return root.canEdit
     if (!root.canEdit) return needs === ""
@@ -920,8 +962,10 @@ Item {
   }
 
   function commandExcuse(needs) {
+    if (needs === "connections" && root.boardLoaded) return root.t("select an item")
     if (needs === "conflict") return root.t("this board has not changed underneath you")
     if (!root.canEdit) return root.damaged ? root.t("this board is read-only") : root.t("the board is not ready yet")
+    if (needs === "link") return root.t("select a connector")
     if (needs === "group") return root.t("mark two or more")
     if (needs === "texture") return root.t("select a note or shape")
     if (needs === "target" || needs === "item") return root.t("nothing is selected")
@@ -935,6 +979,7 @@ Item {
     // still waits for a second key, and the list names the answers instead.
     if (choice.opens) { root.openGroup(choice.opens); return }
     root.endPalette()
+    if (choice.run === "selectLink") { root.selectLink(choice.from, choice.to); return }
     // A version is not a command in the table: it is run as what it is.
     if (choice.run === "restoreVersion") {
       if (root.commandReady(choice.needs)) root.restoreVersion(choice.arg)
@@ -980,6 +1025,7 @@ Item {
 
   function beginFind() {
     if (root.items.count === 0) { root.flash(root.t("nothing on this board to find yet")); return }
+    root.clearLink()
     root.showPinned = false
     root.stopEditing()
     root.finding = true
@@ -1092,12 +1138,15 @@ Item {
     // a board past the cap could not be opened again (Store.boardLimit).
     var copying = ({})
     for (var c = 0; c < ordered.length; c++) copying[root.items.get(ordered[c]).iid] = true
-    var joining = 0
     var joined = Store.linkRows(root.links)
-    for (var k = 0; k < joined.length; k++) if (copying[joined[k].from] && copying[joined[k].to]) joining++
+    var joining = joined.filter(function (l) { return copying[l.from] && copying[l.to] })
     if (root.items.count + ordered.length > Store.MAX_ITEMS) { root.flash(root.tv(Store.FULL_ITEMS)); return }
-    if (root.links.count + joining > Store.MAX_LINKS) { root.flash(root.tv(Store.FULL_LINKS)); return }
-    root.pushUndo()
+    if (root.links.count + joining.length > Store.MAX_LINKS) { root.flash(root.tv(Store.FULL_LINKS)); return }
+    if (joining.length && Store.linkLabelLimit(joined.concat(joining))) {
+      root.flash(root.t("Too much connector text · shorten a label first"))
+      return
+    }
+    root.pushUndo(joined)
     var fresh = []
     var byOriginal = ({})
     var taken = Store.newIds(root.items, root.doc.nextId, ordered.length)
@@ -1118,10 +1167,10 @@ Item {
     }
     // A connector is copied only when both of its ends were: half of one would
     // have to guess which original it still joins.
-    var rows = Store.linkRows(root.links)
-    for (var j = 0; j < rows.length; j++)
-      if (byOriginal[rows[j].from] !== undefined && byOriginal[rows[j].to] !== undefined)
-        root.links.append({ lfrom: byOriginal[rows[j].from], lto: byOriginal[rows[j].to] })
+    for (let j = 0; j < joining.length; j++) {
+      const link = joining[j]
+      root.links.append({ lfrom: byOriginal[link.from], lto: byOriginal[link.to], llabel: link.label || "" })
+    }
     root.markedIds = fresh.length > 1 ? fresh : []
     root.selectedIndex = root.items.count - 1
     root.save()
@@ -1132,17 +1181,19 @@ Item {
   // Indices must arrive descending: removing one shifts every index after it.
   function removeAt(indices) {
     if (indices.length === 0) return
+    root.clearLink()
     root.pushUndo()
     // A line glued to something deleted stays where it is, unglued.
     Store.unglueFrom(root.items, indices)
+    var gone = ({})
     for (var k = 0; k < indices.length; k++) {
-      var id = root.items.get(indices[k]).iid
+      gone[root.items.get(indices[k]).iid] = true
       root.items.remove(indices[k])
-      // Connectors cannot outlive either end.
-      for (var j = root.links.count - 1; j >= 0; j--) {
-        var l = root.links.get(j)
-        if (l.lfrom === id || l.lto === id) root.links.remove(j)
-      }
+    }
+    // Connectors cannot outlive either end: one pass over links for any bulk delete.
+    for (var j = root.links.count - 1; j >= 0; j--) {
+      var l = root.links.get(j)
+      if (gone[l.lfrom] || gone[l.lto]) root.links.remove(j)
     }
     root.markedIds = []
     if (root.selectedIndex >= root.items.count) root.selectedIndex = root.items.count - 1
@@ -1230,6 +1281,113 @@ Item {
   }
 
   // ------------------------------------------------------------------ linking
+  function linkValue(at) {
+    var link = root.links.get(at)
+    return { from: link.lfrom, to: link.lto, label: link.llabel || "" }
+  }
+
+  function selectLink(from, to) {
+    if (!root.boardLoaded) return
+    var at = Store.linkAt(root.links, from, to).at
+    if (at < 0) return
+    if (!root.selectedLink) root.returnItemId = root.idAt(root.selectedIndex)
+    root.cancelLinkEdit()
+    root.markedIds = []
+    root.editIndex = -1
+    root.selectedIndex = -1
+    root.linkingFrom = -1
+    root.gluingFrom = -1
+    root.showPinned = false
+    root.arranging = false
+    root.statusText = ""
+    root.selectedLink = root.linkValue(at)
+    root.focusKeys()
+  }
+
+  function clearLink() {
+    if (!root.selectedLink) return
+    root.cancelLinkEdit()
+    root.selectedLink = null
+    root.returnItemId = -1
+  }
+
+  // Escape returns to the previous item, if any. Navigation needs a
+  // starting point even when the connector was picked on an empty canvas.
+  function leaveLink(navigating) {
+    if (!root.selectedLink) return
+    var at = Store.indexOfId(root.items, root.returnItemId)
+    if (at < 0 && navigating) at = Store.indexOfId(root.items, root.selectedLink.from)
+    root.clearLink()
+    root.showPinned = at >= 0 && root.items.get(at).ipinned === true
+    root.selectedIndex = at
+  }
+
+  function selectedLinkIndex() {
+    var link = root.selectedLink
+    if (!link) return -1
+    var at = Store.linkAt(root.links, link.from, link.to).at
+    if (at < 0) root.clearLink()
+    return at
+  }
+
+  function beginLinkEdit() {
+    if (!root.canEdit || root.editingLink || root.selectedLinkIndex() < 0) return
+    root.closeMenu()
+    root.editingLink = true
+  }
+
+  function cancelLinkEdit() { root.editingLink = false }
+
+  function commitLinkEdit(text) {
+    if (!root.editingLink) return
+    root.cancelLinkEdit()
+    if (!root.canEdit || typeof text !== "string") return
+    var at = root.selectedLinkIndex()
+    if (at < 0) return
+    if (text.length > Store.MAX_LINK_LABEL_LENGTH) {
+      root.flash(root.t("A connector label can hold up to %1 characters", Store.MAX_LINK_LABEL_LENGTH))
+      return
+    }
+    var label = Store.linkLabel(text)
+    if (label === (root.links.get(at).llabel || "")) return
+    // Validate before touching the model or the undo/redo stacks. Keep the
+    // old rows for the undo step so a large model is read just once.
+    var rows = Store.linkRows(root.links), proposed = rows.slice()
+    proposed[at] = { label: label }
+    if (Store.linkLabelLimit(proposed)) {
+      root.flash(root.t("Too much connector text · shorten a label first"))
+      return
+    }
+    root.pushUndo(rows)
+    root.links.setProperty(at, "llabel", label)
+    root.selectedLink = root.linkValue(at)
+    root.save()
+  }
+
+  function reverseLink() {
+    if (!root.canEdit) return
+    var at = root.selectedLinkIndex()
+    if (at < 0) return
+    root.cancelLinkEdit()
+    var link = root.linkValue(at)
+    root.pushUndo()
+    root.links.setProperty(at, "lfrom", link.to)
+    root.links.setProperty(at, "lto", link.from)
+    root.selectedLink = root.linkValue(at)
+    root.save()
+  }
+
+  function removeLink() {
+    if (!root.canEdit) return
+    var at = root.selectedLinkIndex()
+    if (at < 0) return
+    root.clearLink()
+    root.pushUndo()
+    root.links.remove(at)
+    root.save(true)
+    root.flash(root.t("connector removed · u to undo"))
+  }
+
   function toggleLinking() {
     if (root.selected() && root.selected().ipinned) return
     var n = root.selected()
@@ -1354,7 +1512,7 @@ Item {
       root.repaintLinks()
       return
     }
-    root.links.append({ lfrom: a, lto: b })
+    root.links.append({ lfrom: a, lto: b, llabel: "" })
     root.save()
     root.repaintLinks()
   }
@@ -1377,6 +1535,7 @@ Item {
 
   // --------------------------------------------------------------- navigation
   function pointerSelect(index, additive) {
+    root.clearLink()
     // Choosing the far end of a connector by clicking it: the near end is
     // held, as moving to it with the keys holds it, until x joins them or
     // escape lets go. A background is not something to join.
@@ -1449,6 +1608,7 @@ Item {
   }
 
   function selectOnly(index) {
+    root.clearLink()
     root.markedIds = []
     root.selectedIndex = index
     root.editIndex = -1
@@ -1458,6 +1618,7 @@ Item {
 
   function move(dx, dy, carry) {
     if (carry) return root.nudgeSelected(dx, dy)
+    if (root.selectedLink) root.leaveLink(true)
     if (root.selectedIndex < 0) return root.panBy(-dx * 120, -dy * 120)
     var next = Store.nearest(root.items, root.selectedIndex, dx, dy, root.showPinned)
     if (next >= 0) root.selectedIndex = next
@@ -1466,6 +1627,7 @@ Item {
   }
 
   function selectNext(stepBy) {
+    if (root.selectedLink) root.leaveLink(true)
     if (root.items.count === 0) return
     var start = root.selectedIndex
     if (start < 0) start = stepBy > 0 ? -1 : 0
@@ -1550,12 +1712,9 @@ Item {
     var topInset = root.activeBoard ? root.activeBoard.canvasTop + 24 : m
     var sx = root.toScreenX(n.ix), sy = root.toScreenY(n.iy)
     var sw = n.iw * root.zoom, sh = n.ih * root.zoom
-    if (sx < m) root.camX += m - sx
-    else if (sx + sw > root.viewW - m) root.camX -= (sx + sw) - (root.viewW - m)
-    if (sy < topInset) root.camY += topInset - sy
-    else if (sy + sh > root.viewH - m) root.camY -= (sy + sh) - (root.viewH - m)
-    root.repaintGrid()
-    root.repaintLinks()
+    var dx = sx < m ? m - sx : (sx + sw > root.viewW - m ? (root.viewW - m) - (sx + sw) : 0)
+    var dy = sy < topInset ? topInset - sy : (sy + sh > root.viewH - m ? (root.viewH - m) - (sy + sh) : 0)
+    if (dx !== 0 || dy !== 0) root.panBy(dx, dy)
   }
 
   // The board moves what it has drawn rather than drawing it again, where it
@@ -1617,21 +1776,22 @@ Item {
 
   // -------------------------------------------------------------------- modes
   function editSelected() {
-    if (root.selected() && Store.isLine(root.selected().kind)) return
-    if (root.selected() && root.selected().ipinned) return
-    if (!root.canEdit) return
-    if (root.selectedIndex < 0) return
+    if (root.selectedLink) { root.beginLinkEdit(); return }
+    var item = root.selected()
+    if (!root.canEdit || !item || item.ipinned || item.kind === "image" || Store.isLine(item.kind)) return
     root.pushUndo()
     root.editIndex = root.selectedIndex
   }
 
   function stopEditing() {
+    var wasEditing = root.editIndex >= 0
+    root.cancelLinkEdit()
     root.editIndex = -1
     root.focusKeys()
-    root.save()
+    if (wasEditing) root.save()
   }
 
-  function toggleWindowMode() { root.workspace.toggleWindowMode() }
+  function toggleWindowMode() { root.cancelLinkEdit(); root.workspace.toggleWindowMode() }
 
   // Escape unwinds one layer at a time rather than closing outright.
   function back() {
@@ -1640,6 +1800,8 @@ Item {
     else if (root.menuVisible) root.menuVisible = false
     else if (root.finding) root.endFind()
     else if (root.arranging) root.arranging = false
+    else if (root.editingLink) root.cancelLinkEdit()
+    else if (root.selectedLink) root.leaveLink()
     else if (root.showPinned) { root.showPinned = false; root.selectedIndex = -1 }
     else if (root.clearMarks()) root.flash(root.t("marks cleared"))
     else if (root.linkingFrom >= 0) { root.linkingFrom = -1; root.gluingFrom = -1; root.repaintLinks() }
@@ -1659,6 +1821,7 @@ Item {
   // The two ways in that are commands, so the palette and the keys can name
   // them: what is open is saved before the library is looked at.
   function openBrowser() {
+    root.cancelLinkEdit()
     root.flushSave()
     root.library.show()
   }
@@ -1713,13 +1876,20 @@ Item {
     }
     if (root.linkingFrom >= 0 && Store.indexOfId(root.items, root.linkingFrom) < 0) root.linkingFrom = -1
     if (root.gluingFrom >= 0 && Store.indexOfId(root.items, root.gluingFrom) < 0) root.gluingFrom = -1
+    if (root.selectedLink) {
+      root.cancelLinkEdit()
+      const linkAt = root.selectedLinkIndex()
+      if (linkAt >= 0) root.selectedLink = root.linkValue(linkAt)
+      if (root.returnItemId >= 0 && Store.indexOfId(root.items, root.returnItemId) < 0) root.returnItemId = -1
+    }
+    if (root.paletteGroup === "connections" || (root.paletteScope === "link" && !root.selectedLink)) root.endPalette()
     root.repaintLinks()
   }
 
   Connections {
     target: root.doc
     function onEdited(by) { if (by !== root) root.followEdit() }
-    function onLoadSerialChanged() { root.docSerial += 1 }
+    function onLoadSerialChanged() { root.docSerial += 1; root.clearLink() }
   }
 
   // The keyboard is going to the other pane. What was half done here ends the
@@ -1727,6 +1897,7 @@ Item {
   // both have an editor open; what is selected stays for when it comes back.
   function deactivate() {
     root.finishPointerEdit(true)
+    root.cancelLinkEdit()
     if (root.editIndex >= 0) root.stopEditing()
     if (root.finding) root.endFind()
     if (root.paletteVisible) root.endPalette()
@@ -1749,21 +1920,24 @@ Item {
   // again: what was selected on it means nothing now. Leaving it also ends
   // whatever was half done.
   function resetSelection(endModes) {
+    root.clearLink()
+    if (root.paletteGroup === "connections" || root.paletteScope === "link") root.endPalette()
     root.markedIds = []
     root.showPinned = false
     root.selectedIndex = -1
-    // What z holds is an id, and a board read again can give that id to
-    // something else: it never outlives the board it was taken on.
+    // Both gestures hold an id, and an open note editor holds a row index.
+    // A reload replaces the model, so none of them may carry across it.
+    root.linkingFrom = -1
     root.gluingFrom = -1
-    if (!endModes) return
     root.editIndex = -1
-    root.linkingFrom = -1; root.gluingFrom = -1
   }
 
   // The surface is going away. What was half done on it ends; the board and
   // the camera stay where they were for when it comes back.
   function closeView() {
     root.finishPointerEdit(true)
+    root.clearLink()
+    if (root.paletteVisible) root.endPalette()
     root.markedIds = []
     root.showPinned = false
     root.selectedIndex = -1
@@ -1779,12 +1953,13 @@ Item {
   // a pane closed and opened again on that board is not where it was dropped.
   property int docSerial: 0
   function stillShows(board, shown) { return board === root.currentBoard && shown === root.docSerial }
-  onDocChanged: root.docSerial += 1
+  onDocChanged: { root.docSerial += 1; root.clearLink() }
 
   // ------------------------------------------------------- the workspace's
   readonly property string dataDir: root.workspace.dataDir
   readonly property string boardsDir: root.workspace.boardsDir
   readonly property string imagesDir: root.workspace.imagesDir
+  readonly property string versionsDir: root.workspace.versionsDir
   function imagePath(name) { return root.workspace.imagePath(name) }
   function pictureState(name) { return root.workspace.pictureState(name) }
 

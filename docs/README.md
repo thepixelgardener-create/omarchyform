@@ -20,6 +20,8 @@ The [changelog](../CHANGELOG.md) separates unreleased work from tagged releases.
   requirements for code changes.
 
 - [Roadmap](roadmap.md): completed work, unreleased features and future scope.
+- [0.7 candidate](connector-editing-plan.md) for editable, labeled connectors,
+  with [timings](performance.md#editable-connectors--2026-12-13) and outstanding release checks.
 - [Competitive landscape, 2026-10-26](competitive-landscape-2026-10-26.md): expanded competitors, multiple filters, niche hypotheses and essential-feature priorities.
 - [Competitive review, 2026-10-25](competitive-review-2026-10-25.md): researched,
   challenged priorities; a proposal rather than a change to the release roadmap.

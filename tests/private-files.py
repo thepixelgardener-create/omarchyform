@@ -264,4 +264,92 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     assert heavy_board.read_bytes() == b'replaced'
     assert heavy_backup.stat().st_size == helper.MAX_BOARD_BYTES
 
+    # filesize and peek refuse non-regular files (FIFO/symlink/dir) and peek
+    # bounds bytes on a single non-blocking descriptor.
+    fifo = boards / 'peek-pipe.json'
+    os.mkfifo(fifo)
+    link_board = boards / 'peek-sym.json'
+    link_board.symlink_to(board)
+    assert run('filesize', [fifo]).returncode == 3
+    assert run('filesize', [link_board]).returncode == 3
+    assert run('filesize', [boards / 'missing.json']).stdout == b'0'
+    assert run('peek', [fifo, boards]).returncode == 3
+    assert run('peek', [link_board, boards]).returncode == 3
+    assert run('peek', [boards / 'missing.json', boards]).stdout == b''
+    peek_ok = run('peek', [board, boards])
+    assert peek_ok.returncode == 0
+    peek_rev, sep, peek_body = peek_ok.stdout.partition(b'\n')
+    assert sep == b'\n' and peek_rev == run('revision', [board]).stdout and peek_body == board.read_bytes()
+    over_peek = boards / 'over-peek.json'
+    over_peek.write_bytes(b'')
+    os.truncate(over_peek, helper.MAX_BOARD_BYTES + 1)
+    peek_big = run('peek', [over_peek, boards])
+    assert peek_big.returncode == 5 and peek_big.stdout == b''
+    over_peek.unlink()
+    fifo.unlink()
+    link_board.unlink()
+
+    # Non-regular lock targets (FIFO/symlink) are refused without blocking.
+    fifo_lock = root / 'peek-pipe.lock'
+    os.mkfifo(fifo_lock)
+    assert run('commit', [board, backup, fifo_lock, '-', boards, backups], b'nope').returncode == 3
+    fifo_lock.unlink()
+    sym_lock = root / 'peek-sym.lock'
+    sym_lock.symlink_to(backup)
+    assert run('commit', [board, backup, sym_lock, '-', boards, backups], b'nope').returncode == 3
+    sym_lock.unlink()
+
+    # export refuses writing into a separately symlinked boards root outside dataDir.
+    linked_data = root / 'linked-data'
+    linked_data.mkdir()
+    external_boards = root / 'external-boards'
+    external_boards.mkdir()
+    (linked_data / 'boards').symlink_to(external_boards)
+    staged_export = linked_data / '.staged.json'
+    staged_export.write_bytes(b'{}')
+    assert run('export', [staged_export, external_boards / 'victim.json', linked_data]).returncode == 3
+    assert not (external_boards / 'victim.json').exists()
+    staged_export.unlink()
+
+    # publish refuses oversized staged files, clears stale versions when given versions_root,
+    # and discardimages handles >32 files while unlinking only confined plain files.
+    big_stage = root / '.big-stage.json'
+    big_stage.write_bytes(b'')
+    os.truncate(big_stage, helper.MAX_BOARD_BYTES + 1)
+    assert run('publish', [boards, 'big', big_stage]).returncode == 5
+    big_stage.unlink()
+    versions_root = root / 'versions'
+    stale_ver = versions_root / 'v1' / 'reused.json'
+    stale_ver.mkdir(parents=True)
+    (stale_ver / '20200101-000000.json').write_bytes(b'old-board-history')
+    reused_stage = root / '.reused.json'
+    reused_stage.write_bytes(b'{}')
+    pub = run('publish', [boards, 'reused', reused_stage, versions_root])
+    assert pub.returncode == 0 and pub.stdout == b'reused.json'
+    assert not stale_ver.exists(), 'publish clears stale versions under a reused name'
+    # If unlinking the staged file fails after target is durably linked, publish still succeeds.
+    ro_stage_dir = root / 'ro-stage'
+    ro_stage_dir.mkdir(mode=0o700)
+    ro_stage = ro_stage_dir / '.stage.json'
+    ro_stage.write_bytes(b'{}')
+    os.chmod(ro_stage_dir, 0o500)
+    try:
+        pub_ro = run('publish', [boards, 'durable', ro_stage, versions_root])
+        assert pub_ro.returncode == 0 and pub_ro.stdout == b'durable.json', 'post-publish unlink error never misreports failure'
+        assert (boards / 'durable.json').read_bytes() == b'{}'
+    finally:
+        os.chmod(ro_stage_dir, 0o700)
+    imgs = root / 'imgs'
+    imgs.mkdir()
+    outside_img = root / 'outside.png'
+    outside_img.write_bytes(b'keep')
+    many_imgs = [f'drop-{i}.png' for i in range(40)]
+    for name in many_imgs:
+        (imgs / name).write_bytes(b'gone')
+    (imgs / 'sym.png').symlink_to(outside_img)
+    assert run('discardimages', [imgs, *many_imgs, 'sym.png', '../outside.png']).returncode == 0
+    for name in many_imgs:
+        assert not (imgs / name).exists(), f'{name} removed even past 32 args'
+    assert outside_img.read_bytes() == b'keep' and (imgs / 'sym.png').is_symlink()
+
 print('ok — private filesystem transport: titles absent from argv/environment, no children, commit/backup/conflict/collision semantics')

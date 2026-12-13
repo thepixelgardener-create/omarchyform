@@ -32,6 +32,28 @@ ShellRoot {
       if (action === "clipcopy") test.check(args.length === 0, "helper argv contains no note text")
       return ["bash", test.dir + "/BoardFiles.sh", action].concat(args)
     }
+    function flash(message, kind) {
+      test.check(test.round < 4, "clipboard failure must not report success")
+      test.check(kind === "copy", "copy success feedback")
+      test.check(test.read("copied") === test.expected, "exact clipboard bytes including Unicode and trailing newlines")
+      test.check(test.read("copy-argc") === "0", "wl-copy has no text arguments")
+      test.check(test.read("copy-argv").indexOf(test.secret) === -1, "process metadata excludes private text")
+      test.round++
+      if (test.round === 4) failure.setText("fail")
+      else Qt.callLater(test.next)
+    }
+    function report(message, kind) {
+      test.check(test.round === 4 && kind === "copy", "clipboard failure feedback")
+      console.log("CLIPBOARD_TESTS_PASSED")
+      Qt.quit()
+    }
+  }
+  Item {
+    id: other
+    function t(text) { return text }
+    function tn(one, many, count) { return ctl.tn(one, many, count) }
+    function flash(message, kind) { test.check(false, "success went to the other pane") }
+    function report(message, kind) { test.check(false, "failure went to the other pane") }
   }
   function next() {
     items.clear()
@@ -42,27 +64,18 @@ ShellRoot {
       items.append({kind: "note", itext: "second note"})
       expected += "\n\nsecond note"
     }
-    exchange.copyItems(round === 0 ? [1, 0] : [0])
+    exchange.ctl = ctl
+    if (round >= 3) exchange.copyLabel(ctl, expected)
+    else exchange.copyItems(ctl, round === 0 ? [1, 0] : [0])
+    // Focus moves before the child can return a result, including on failure.
+    exchange.ctl = other
     items.setProperty(0, "itext", "edited after copying")
   }
   BoardExchange {
     id: exchange
     ctl: ctl
-    onFinished: function(message, kind) {
-      test.check(test.round < 3, "clipboard failure must not report success")
-      test.check(kind === "copy", "copy success feedback")
-      test.check(test.read("copied") === test.expected, "exact clipboard bytes including Unicode and trailing newlines")
-      test.check(test.read("copy-argc") === "0", "wl-copy has no text arguments")
-      test.check(test.read("copy-argv").indexOf(test.secret) === -1, "process metadata excludes private text")
-      test.round++
-      if (test.round === 3) failure.setText("fail")
-      else Qt.callLater(test.next)
-    }
-    onFailed: function(message, kind) {
-      test.check(test.round === 3 && kind === "copy", "clipboard failure feedback")
-      console.log("CLIPBOARD_TESTS_PASSED")
-      Qt.quit()
-    }
+    onFinished: test.check(false, "copy must answer the pane that asked")
+    onFailed: test.check(false, "copy errors must answer the pane that asked")
   }
   Connections { target: failure; function onSaved() { test.next() } }
   Component.onCompleted: Qt.callLater(test.next)

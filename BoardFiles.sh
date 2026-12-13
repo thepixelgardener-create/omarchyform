@@ -332,13 +332,18 @@ case "$operation" in
     # loading one is, and the type is read from the bytes rather than the name.
     images_root=$1 picture=$2
     confined "$images_root" "$picture"
-    case "$(file -bL --mime-type -- "$images_root/$picture")" in
+    [[ -f $images_root/$picture && ! -L $images_root/$picture ]] || exit 4
+    size=$(stat -c %s -- "$images_root/$picture") || exit 4
+    (( size > 0 && size <= max_image_bytes )) || exit 5
+    image_extension "$images_root/$picture" >/dev/null || exit 4
+    mime=$(file -b --mime-type -- "$images_root/$picture")
+    case "$mime" in
       image/*) ;;
       *) exit 4 ;;
     esac
     # Both read the picture; nothing in this pipeline writes it.
     # shellcheck disable=SC2094
-    wl-copy --type "$(file -bL --mime-type -- "$images_root/$picture")" < "$images_root/$picture"
+    wl-copy --type "$mime" < "$images_root/$picture"
     ;;
   importimage)
     # A dropped path is untrusted: it names a file to read, never where bytes
@@ -375,28 +380,36 @@ case "$operation" in
     # JSON in a shell is how a filename becomes a syntax error. A picture that
     # is not there is reported rather than skipped: the board says it has one.
     #
-    # The sizes are totalled before anything is encoded, so the answer is either
-    # the whole set or none of it. Half a board's pictures is not something the
-    # person saving the copy could act on.
+    # Enforce the byte budget on the bytes actually read into private staging so
+    # a file growing after stat cannot push unbounded output into QML.
     images_root=$1 budget=$2
     shift 2
+    [[ $budget =~ ^[0-9]+$ ]] || exit 2
+    [[ -d $images_root ]] || exit 3
+    bundle_out=$(mktemp -- "$images_root/.omarchyform-bundle-XXXXXX")
+    bundle_item=$(mktemp -- "$images_root/.omarchyform-item-XXXXXX")
+    trap 'rm -f -- "$bundle_out" "$bundle_item"' EXIT
     total=0
     for name in "$@"; do
       if confined "$images_root" "$name" && [[ -f $images_root/$name && ! -L $images_root/$name ]]; then
-        size=$(stat -Lc %s -- "$images_root/$name") || exit 1
-        total=$((total + size))
-      fi
-    done
-    if (( total > budget )); then printf '!toolarge\t%s\n' "$total"; exit 0; fi
-    for name in "$@"; do
-      if confined "$images_root" "$name" && [[ -f $images_root/$name && ! -L $images_root/$name ]]; then
-        printf '%s\t' "$name"
-        base64 -w0 -- "$images_root/$name"
-        printf '\n'
+        remaining=$((budget - total))
+        head -c "$((remaining + 1))" -- "$images_root/$name" > "$bundle_item" || exit 1
+        actual=$(stat -c %s -- "$bundle_item") || exit 1
+        total=$((total + actual))
+        if (( total > budget )); then
+          printf '!toolarge\t%s\n' "$total"
+          exit 0
+        fi
+        {
+          printf '%s\t' "$name"
+          base64 -w0 -- "$bundle_item"
+          printf '\n'
+        } >> "$bundle_out"
       else
-        printf '%s\t!missing\n' "$name"
+        printf '%s\t!missing\n' "$name" >> "$bundle_out"
       fi
     done
+    cat -- "$bundle_out"
     ;;
   unbundleimage)
     # A picture that arrived inside a board. The name it came with is not used

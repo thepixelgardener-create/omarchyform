@@ -35,13 +35,6 @@ QtObject {
   readonly property color dotColor: colours.chosen
     ? Qt.rgba(colours.foreground.r, colours.foreground.g, colours.foreground.b, colours.isLight ? 0.13 : 0.08)
     : colours.base.dotColor
-  // A note's coloured spans follow whatever it is drawn in, as its fill does.
-  readonly property var markupColors: colours.chosen ? ({
-    foreground: colours.chosen.foreground,
-    accent: colours.chosen.borders.accent,
-    urgent: colours.chosen.borders.urgent,
-    muted: colours.chosen.borders.muted
-  }) : colours.base.markupColors
 
   readonly property string fontFamily: colours.base.fontFamily
   readonly property int fontBody: colours.base.fontBody

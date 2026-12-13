@@ -41,13 +41,13 @@ Item {
   property string versionsRoot: ""
   property string versionMode: "spaced"
 
-  function save(path, text, backupPath, allowedRoot, allowedBackupRoot, lock, expectedRevision, versionsPath, allowedVersionsRoot, keepAlways) {
+  function save(path, text, backupPath, allowedRoot, allowedBackupRoot, lock, expectedRevision, versionsPath, allowedVersionsRoot, keepAlways, freshCreate) {
     if (busy) return false
     boardRoot = allowedRoot || ""
     backupRoot = allowedBackupRoot || ""
     versionsTarget = versionsPath || ""
     versionsRoot = allowedVersionsRoot || ""
-    versionMode = keepAlways === true ? "always" : "spaced"
+    versionMode = freshCreate === true ? "fresh" : keepAlways === true ? "always" : "spaced"
     target = path
     contents = text
     backupTarget = backupPath ? backupPath : path + ".bak"

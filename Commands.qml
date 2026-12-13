@@ -117,7 +117,7 @@ Item {
         anchors.leftMargin: typed.cursorRectangle.x + typed.cursorRectangle.width + panel.sp(4)
         visible: typed.text === ""
         text: panel.ctl.paletteGroup !== "" ? panel.ctl.t("%1 · backspace: back", Store.groupTitle(panel.ctl.paletteGroup, panel.ctl.tv))
-          : panel.ctl.paletteScope === "selection" ? panel.ctl.t("Do something with it…") : panel.ctl.t("Run a command…")
+          : panel.ctl.paletteScope === "all" ? panel.ctl.t("Run a command…") : panel.ctl.t("Do something with it…")
         color: Kit.Color.textFaint
         font.family: Kit.Style.font.family
         font.pixelSize: Kit.Style.font.heading
@@ -135,8 +135,10 @@ Item {
         font.family: Kit.Style.font.family
         font.pixelSize: Kit.Style.font.heading
         Accessible.role: Accessible.EditableText
-        Accessible.name: panel.ctl.t("Command to run")
-        Accessible.description: panel.ctl.tn("%1 command matches", "%1 commands match", panel.ctl.paletteMatches.length)
+        Accessible.name: panel.ctl.paletteGroup === "connections" ? panel.ctl.t("Find a connector") : panel.ctl.t("Command to run")
+        Accessible.description: panel.ctl.paletteGroup === "connections"
+          ? panel.ctl.tn("%1 connector matches", "%1 connectors match", panel.ctl.paletteMatches.length)
+          : panel.ctl.tn("%1 command matches", "%1 commands match", panel.ctl.paletteMatches.length)
         onTextChanged: panel.ctl.setPaletteQuery(typed.text)
         readonly property string held: panel.ctl.paletteQuery
         onHeldChanged: if (typed.held !== typed.text) typed.text = typed.held
@@ -190,7 +192,8 @@ Item {
           height: panel.rowHeight
           readonly property bool atCursor: row.index === panel.ctl.paletteIndex
           command: row.modelData
-          name: panel.ctl.tv(row.modelData.name)
+          // A connector's text is already in the board's own words.
+          name: row.modelData.literal ? row.modelData.name : panel.ctl.tv(row.modelData.name)
           // Dimmed rather than hidden. A command that cannot run now is still
           // one this board has, and hiding it would teach that it does not
           // exist; the excuse beside it says what it is waiting for.
@@ -201,7 +204,7 @@ Item {
           // Named for anything reading the screen rather than looking at it:
           // what the command is, what it answers to, and why it cannot run.
           Accessible.role: Accessible.Button
-          Accessible.name: panel.ctl.tv(row.modelData.name)
+          Accessible.name: row.name
                            + (row.modelData.key === "" ? "" : ", " + row.modelData.key)
           Accessible.description: row.excuse
           Accessible.focused: row.atCursor

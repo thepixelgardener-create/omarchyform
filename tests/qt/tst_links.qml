@@ -54,6 +54,7 @@ TestCase {
     ctl.zoom = 1
     ctl.showGrid = false
     ctl.selectedIndex = -1
+    ctl.selectedLink = null
     ctl.linkingFrom = -1
   }
 
@@ -61,7 +62,7 @@ TestCase {
   function drawn() {
     var canvas = findChild(surface, "connectors")
     var painted = signalSpy.createObject(test, { target: canvas, signalName: "painted" })
-    surface.repaintLinks()
+    surface.repaintLinks(true)
     painted.wait(5000)
     painted.destroy()
     return grabImage(surface)
@@ -123,6 +124,144 @@ TestCase {
     return shot.pixel(Math.round((g.toX + g.leftX + g.rightX) / 3), Math.round((g.toY + g.leftY + g.rightY) / 3))
   }
 
+  function test_labelHitMovesWithTheBoard() {
+    ctl.items.append(note(1, 100, 250))
+    ctl.items.append(note(2, 500, 250))
+    ctl.links.append({ lfrom: 1, lto: 2, llabel: "approved" })
+    var before = drawn()
+    var link = { from: 1, to: 2 }
+    var labels = surface.linkDetails(surface.currentLines()).labels
+    compare(labels.length, 1)
+    var box = labels[0]
+    verify(box.w > 40)
+    var background = before.pixel(400, 100)
+    var ink = 0
+    for (var x = box.left; x < box.left + box.w; x++)
+      for (var y = box.top + 1; y < box.top + box.h - 1; y++)
+        if (Math.abs(y - 290) > 2 && before.pixel(x, y) !== background) ink++
+    verify(ink > 20, "letters rather than a line, " + ink + " pixels")
+    compare(surface.pickConnector(360, box.top + 1), link, "the label itself, outside stroke reach")
+    compare(surface.pickConnector(260, 298), link)
+    compare(surface.pickConnector(260, 299), null)
+    compare(paintsDuring(function () { ctl.camY += 60; surface.panned() }), 0, "a complete label can pan")
+    compare(surface.pickConnector(360, box.top + 61), link)
+    compare(surface.pickConnector(360, box.top + 1), null)
+    ctl.links.setProperty(0, "llabel", "")
+    compare(surface.pickConnector(360, box.top + 61), null, "cleared before the next paint")
+    drawn()
+    ctl.links.clear()
+    compare(surface.pickConnector(360, 350), null, "no stale pick after deletion")
+  }
+
+  function test_aSelectedConnectorWinsTheCrossing() {
+    ctl.items.append(note(1, 50, 180))
+    ctl.items.append(note(2, 550, 420))
+    ctl.items.append(note(3, 550, 180))
+    ctl.items.append(note(4, 50, 420))
+    ctl.links.append({ lfrom: 1, lto: 2, llabel: "yes" })
+    ctl.links.append({ lfrom: 3, lto: 4, llabel: "no" })
+    drawn()
+    compare(surface.pickConnector(360, 340), { from: 3, to: 4 }, "last painted wins")
+    compare(surface.linkDetails(surface.currentLines()).labels.length, 1, "one label at the crossing")
+    compare(paintsDuring(function () { ctl.selectedLink = { from: 1, to: 2, label: "yes" } }), 0,
+            "selecting leaves the normal strokes intact")
+    compare(surface.pickConnector(360, 340), { from: 1, to: 2 })
+    var details = surface.linkDetails(surface.currentLines())
+    compare(details.labels[0].link.label, "yes")
+    compare(details.marked.length, 1)
+    ctl.links.setProperty(0, "llabel", "")
+    ctl.links.setProperty(1, "llabel", "")
+    compare(surface.pickConnector(360, 340), { from: 1, to: 2 }, "same priority for strokes")
+    ctl.selectedLink = null
+    compare(surface.pickConnector(360, 340), { from: 3, to: 4 })
+    compare(surface.pickConnector(380, 350), { from: 1, to: 2 }, "nearest stroke")
+  }
+
+  function test_aClippedCaptionCanPanIntoView() {
+    // Both endpoints and the shaft are outside the left edge. Only the
+    // caption crosses it, and translating a clipped bitmap would lose text.
+    ctl.items.append(note(1, -90, 100))
+    ctl.items.append(note(2, -90, 420))
+    ctl.links.append({ lfrom: 1, lto: 2, llabel: "approved for release" })
+    drawn()
+    compare(surface.pickConnector(5, 300), { from: 1, to: 2 })
+    verify(!surface.currentLines().inside)
+    verify(paintsDuring(function () { ctl.camX += 330; surface.panned() }) > 0)
+    compare(surface.pickConnector(265, 300), { from: 1, to: 2 }, "the part formerly clipped")
+    compare(surface.pickConnector(5, 300), null)
+  }
+
+  function test_crossingStrokeWithOffscreenCaption() {
+    ctl.items.append(note(1, 0, 180))
+    ctl.items.append(note(2, 6000, 180))
+    ctl.links.append({ lfrom: 1, lto: 2, llabel: "yes" })
+    drawn()
+    var lines = surface.currentLines()
+    compare(surface.linkDetails(lines).labels.length, 0, "skip text layout beyond the window")
+    compare(surface.pickConnector(500, 220), { from: 1, to: 2 }, "the visible stroke is still selectable")
+    ctl.camX -= 2600
+    surface.panned()
+    var box = surface.linkDetails(surface.currentLines()).labels[0]
+    compare(box.link.label, "yes", "the midpoint has come into view")
+  }
+
+  function test_compactBranchesKeepBothOutcomes() {
+    ctl.zoom = 0.2
+    ctl.camX = 120
+    ctl.camY = 100
+    for (let i = 0; i < 2; i++) {
+      ctl.items.append(note(1 + i * 2, 0, i * 100))
+      ctl.items.append(note(2 + i * 2, 700, i * 100))
+      ctl.links.append({ lfrom: 1 + i * 2, lto: 2 + i * 2, llabel: i ? "no" : "yes" })
+    }
+    drawn()
+    var labels = surface.linkDetails(surface.currentLines()).labels
+    compare(labels.length, 2)
+    compare(surface.pickConnector(202, 108), { from: 1, to: 2 })
+    compare(surface.pickConnector(202, 128), { from: 3, to: 4 })
+  }
+
+  function test_labelMeasurementFollowsPaintPriority() {
+    var measured = []
+    var metrics = { height: 14, advanceWidth: function (text) { measured.push(text); return 100 } }
+    function link(x, text) { return { fromX: x - 10, toX: x + 10, fromY: 40, toY: 40, label: text } }
+    var selected = link(120, "__proto__"), repeated = link(300, "__proto__")
+    // Both midpoints are in different cells from the selected label.
+    // The covered one would still hide the next label in its own cell.
+    var behind = link(168, "behind"), sameCell = link(178, "same cell")
+    var lines = [sameCell, behind, repeated, selected]
+    var labels = Store.connectorLabels(lines, [selected], metrics, 1, 0, 0, 1, 800, 600)
+    compare(measured, ["__proto__"], "skip hidden text and reuse a measured width")
+    compare(labels.length, 2)
+    compare(labels[0].link, selected)
+    verify(labels[0].highlight)
+    compare(labels[1].link, repeated)
+    verify(!labels[1].highlight)
+    metrics.advanceWidth = function () { return 50 }
+    labels = Store.connectorLabels(lines, [selected], metrics, 1, 0, 0, 1, 800, 600)
+    compare(labels[0].w, 62, "measure again when the font changes")
+  }
+
+  function test_pickReachIsInScreenPixels_data() {
+    return [{tag:"overview", zoom:0.2}, {tag:"detail", zoom:4}]
+  }
+  function test_pickReachIsInScreenPixels(row) {
+    ctl.zoom = row.zoom
+    ctl.camX = 400 - 360 * ctl.zoom
+    ctl.camY = 300 - 290 * ctl.zoom
+    ctl.items.append(note(1, 100, 250))
+    ctl.items.append(note(2, 500, 250))
+    ctl.links.append({ lfrom: 1, lto: 2, llabel: "" })
+    drawn()
+    compare(surface.pickConnector(400, 308), { from: 1, to: 2 })
+    compare(surface.pickConnector(400, 309), null)
+    var g = surface.currentLines().lines[0]
+    compare(surface.pickConnector(g.leftX * ctl.zoom + ctl.camX, g.leftY * ctl.zoom + ctl.camY),
+      { from: 1, to: 2 }, "the wing, including beyond the stroke's reach")
+    ctl.items.setProperty(1, "ix", 140)
+    compare(surface.pickConnector(400, 300), null, "overlap has no stroke")
+  }
+
   // The board keeps a copy of where items are; a move, a resize and a new
   // shape each reach it, and the head is drawn where the item now is.
   function test_aConnectorFollowsItsItems() {
@@ -175,9 +314,22 @@ TestCase {
     compare(shown(surface), expected(), "a board of the same ids, somewhere else")
   }
 
-  // A board opens its items before its connectors, and keeps only the index
-  // until there is a connector to draw: what moved meanwhile is where the
-  // connector then starts, and so is what moves once the last one has gone.
+  function test_itemSlicesWaitForTheFirstPreview() {
+    drawn()
+    compare(paintsDuring(function () {
+      ctl.items.append(note(1, 100, 250))
+      ctl.items.append(note(2, 500, 250))
+    }), 0, "an empty connector layer needs no new paint")
+    verify(surface.linkIndexDirty)
+    ctl.linkingFrom = 1
+    ctl.selectedIndex = 1
+    tryVerify(function () { return !surface.linkIndexDirty })
+    compare(surface.linkIndex[1], 0)
+    compare(surface.linkIndex[2], 1)
+  }
+
+  // A board opens its items before its connectors. An explicit paint
+  // builds only the index until there is a connector to draw.
   function test_connectorsArriveAfterTheirItems() {
     ctl.items.append(note(1, 100, 250))
     ctl.items.append(note(2, 500, 250))
@@ -290,7 +442,7 @@ TestCase {
     var ctx = scratch.getContext("2d")
     ctx.reset()
     var started = Date.now()
-    surface.paintConnectors(ctx, heads, 1, 0, 0)
+    Store.paintConnectors(ctx, heads, 1, 0, 0)
     var took = Date.now() - started
     ctx.reset()
     verify(took < 250, "16,000 connectors handed to the canvas in " + took + " ms")

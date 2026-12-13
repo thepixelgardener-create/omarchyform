@@ -46,6 +46,11 @@ Item {
   // importing and exporting for the rest of the session, and a failure nobody
   // is told about looks exactly like nothing having happened.
   function fail(message, kind) {
+    if (exchange.pendingLanded.length > 0) {
+      const stranded = exchange.pendingLanded
+      exchange.pendingLanded = []
+      exchange.discardLandedFiles(stranded)
+    }
     error = message
     try { failed(message, kind) } finally { busy = false }
   }
@@ -56,19 +61,23 @@ Item {
     return stageImport(text, name, editFirst)
   }
 
-  // Internal continuation: retain the operation owner between import stages.
-  function stageImport(text, name, editFirst) {
+  function writeStaging(op, prefix, name, fallback, text) {
     error = ""
-    firstNote = editFirst
-    baseName = Store.nameIsValid(name) ? name : "imported"
-    operation = "publish"
+    baseName = Store.nameIsValid(name) ? name : fallback
+    operation = op
     // Cleared and deferred: writing in the same turn as the path assignment
     // goes to the path the view still holds, and onSaved never arrives.
     output.path = ""
-    output.path = exchange.ctl.dataDir + "/.import-" + Date.now() + ".json"
+    output.path = exchange.ctl.dataDir + "/." + prefix + "-" + Date.now() + ".json"
     var body = text
     Qt.callLater(function () { output.setText(body) })
     return true
+  }
+
+  // Internal continuation: retain the operation owner between import stages.
+  function stageImport(text, name, editFirst) {
+    firstNote = editFirst
+    return writeStaging("publish", "import", name, "imported", text)
   }
 
   // Put this text in the library under a name nothing else has, and say what
@@ -77,14 +86,7 @@ Item {
   function saveCopy(text, name) {
     if (busy) return false
     busy = true
-    error = ""
-    baseName = Store.nameIsValid(name) ? name : "copy"
-    operation = "copy"
-    output.path = ""
-    output.path = exchange.ctl.dataDir + "/.copy-" + Date.now() + ".json"
-    var body = text
-    Qt.callLater(function () { output.setText(body) })
-    return true
+    return writeStaging("copy", "copy", name, "copy", text)
   }
 
   function newBoard() {
@@ -106,6 +108,7 @@ Item {
     if (busy) return
     error = ""
     createdNote = ""
+    pendingLanded = []
     busy = true
     reading.source = path
     reading.command = exchange.ctl.fileCommand("read", [path])
@@ -133,7 +136,9 @@ Item {
   }
 
   function readImportChecked(path, raw) {
-    var data = Store.readFile(raw)
+    var parsed = null
+    try { parsed = Store.parseJson(raw) } catch (e) { parsed = null }
+    var data = parsed ? Store.boardOf(parsed) : null
     if (!data) {
       exchange.fail(Store.jsonFits(raw) ? exchange.ctl.t("That file is not a supported board")
                                         : exchange.ctl.t("That board %1", exchange.ctl.tv(Store.TOO_LONG_LIST)), "board")
@@ -142,30 +147,69 @@ Item {
     // Held to what a board may be before anything of it lands in the library.
     var refused = Store.boardLimit(data)
     if (refused !== "") { exchange.fail(exchange.ctl.t("That board %1", exchange.ctl.tv(refused)), "board"); return }
-    var clean = JSON.stringify(Store.importBoard(raw))
+    var cleanObj = Store.importBoard(parsed)
     var base = Store.baseName(path).replace(/(\.omarchyform)?\.json$/i, "")
     // A copy saved to share carries its pictures inside it. They have to be
     // written into this machine's own images folder, under names of its
     // choosing, before the board can point at them.
-    var carried = Store.sharedImages(raw)
-    var names = Object.keys(carried)
-    // A picture the file claims but this will not accept — too large, or a
-    // name no board would write — means the board cannot arrive whole. It is
-    // refused rather than opened with holes in it, and the file it came from
-    // is untouched, so there is something left to try again with.
-    var declared = Store.declaredImageCount(raw)
-    if (declared !== names.length) {
+    var carried = Store.sharedImages(parsed)
+    var carriedNames = Object.keys(carried)
+    // A picture the file claims but this will not accept — too large, too many,
+    // or a name no board would write — means the board cannot arrive whole.
+    var declared = Store.declaredImageCount(parsed)
+    if (declared !== carriedNames.length) {
       exchange.fail(exchange.ctl.t("That board carries %1 of %2 pictures this cannot accept; nothing was imported",
-                                   declared - names.length, declared), "board")
+                                   declared - carriedNames.length, declared), "board")
       return
     }
+    // Only unbundle pictures actually referenced by live image items so
+    // unreferenced embedded entries neither spawn helpers nor stay on disk.
+    var used = Object.create(null)
+    var rows = cleanObj.items || cleanObj.notes || []
+    for (let i = 0; i < rows.length; i++)
+      if (rows[i].kind === "image" && Store.imageIsValid(rows[i].src)) used[rows[i].src] = true
+    var names = []
+    for (let j = 0; j < carriedNames.length; j++)
+      if (used[carriedNames[j]]) names.push(carriedNames[j])
     // Through the same rewrite even when nothing was carried: a board that
     // leaves its pictures out still names them, and those names would address
     // whatever this library happens to hold under them.
-    if (names.length === 0) { exchange.stageImport(Store.withSharedImages(clean, {}), base, false); return }
+    if (names.length === 0) { exchange.stageImport(Store.withSharedImages(cleanObj, {}), base, false); return }
     busy = true
-    exchange.sharing = { raw: clean, base: base, images: carried, names: names, at: 0, landed: {} }
+    exchange.sharing = { raw: cleanObj, base: base, images: carried, names: names, at: 0,
+                         landed: Object.create(null), landedFiles: [] }
     exchange.nextSharedImage()
+  }
+
+  // Pictures landed for an import currently in staging/publication: kept until
+  // publication confirms success, or cleaned up if staging or publish fails.
+  property var pendingLanded: []
+  property var discardQueue: []
+  property string discardDir: ""
+
+  function discardLanded(job) {
+    if (!job || !job.landedFiles || !job.landedFiles.length) return
+    exchange.discardLandedFiles(job.landedFiles)
+  }
+
+  function discardLandedFiles(files) {
+    if (!files || !files.length) return
+    exchange.discardDir = exchange.ctl.imagesDir
+    exchange.discardQueue = exchange.discardQueue.concat(files)
+    exchange.nextDiscard()
+  }
+
+  function nextDiscard() {
+    if (discardImages.running || !exchange.discardQueue.length || !exchange.discardDir) return
+    var batch = exchange.discardQueue.slice(0, Store.MAX_BUNDLE_IMAGES)
+    exchange.discardQueue = exchange.discardQueue.slice(batch.length)
+    discardImages.command = exchange.ctl.fileCommand("discardimages", [exchange.discardDir].concat(batch))
+    discardImages.running = true
+  }
+
+  BoardFileProcess {
+    id: discardImages
+    onExited: function () { exchange.nextDiscard() }
   }
 
   // One picture at a time, and through a staged file rather than an argument:
@@ -175,7 +219,9 @@ Item {
   function nextSharedImage() {
     try { exchange.nextSharedImageChecked() }
     catch (e) {
+      const job = exchange.sharing
       exchange.sharing = null
+      exchange.discardLanded(job)
       exchange.fail(exchange.ctl.t("That board has invalid fields or is too large; nothing was imported"), "board")
     }
   }
@@ -186,11 +232,14 @@ Item {
       // Each Node can retain a decode, including repeated and offscreen uses.
       // Counted by the loader's rule: an image item whose src is missing or no
       // picture's name opens as a note and draws nothing.
-      var data = Store.readFile(Store.withSharedImages(job.raw, job.landed))
-      var names = []
-      for (var i = 0; i < data.items.length; i++) {
-        var item = data.items[i]
-        if (item.kind === "image" && Store.imageIsValid(item.src)) names.push(item.src)
+      const doc = typeof job.raw === "string" ? Store.readFile(job.raw) : job.raw
+      const rows = (doc && (doc.items || doc.notes)) || []
+      const names = []
+      for (let i = 0; i < rows.length; i++) {
+        const item = rows[i]
+        const mapped = item.kind === "image" && item.src && Object.prototype.hasOwnProperty.call(job.landed, item.src)
+          ? job.landed[item.src] : ""
+        if (mapped && Store.imageIsValid(mapped)) names.push(mapped)
       }
       imageBudget.input = names.length ? names.join("\n") + "\n" : ""
       imageBudget.command = exchange.ctl.fileCommand("imagebudget", [exchange.ctl.imagesDir])
@@ -204,7 +253,7 @@ Item {
     Qt.callLater(function () { bytes.setText(body) })
   }
 
-  Process {
+  BoardProcess {
     id: imageBudget
     property string input: ""
     onStarted: { imageBudget.write(imageBudget.input); imageBudget.stdinEnabled = false }
@@ -212,16 +261,20 @@ Item {
       var job = exchange.sharing
       exchange.sharing = null
       if (code !== 0) {
+        exchange.discardLanded(job)
         exchange.fail(code === 7
           ? exchange.ctl.t("That board's pictures exceed 40 megapixels in total; nothing was imported")
           : code === 12 ? exchange.ctl.t("That board's repeated pictures exceed 32 MiB of image data; nothing was imported")
           : exchange.ctl.t("That board's picture dimensions could not be checked; nothing was imported"), "board")
         return
       }
+      exchange.pendingLanded = job && job.landedFiles ? job.landedFiles.slice() : []
       try {
         exchange.createdNote = ""
         exchange.stageImport(Store.withSharedImages(job.raw, job.landed), job.base, false)
-      } catch (e) { exchange.fail(exchange.ctl.t("That board has invalid fields or is too large; nothing was imported"), "board") }
+      } catch (e) {
+        exchange.fail(exchange.ctl.t("That board has invalid fields or is too large; nothing was imported"), "board")
+      }
     }
   }
 
@@ -229,14 +282,16 @@ Item {
     var job = exchange.sharing
     // A picture that did not arrive is not something to paper over: the board
     // would open with an item pointing at nothing, and nothing would say why.
-    // The pictures that did land stay in the pictures folder, unreferenced, in
-    // the same way a picture whose item was deleted does.
+    // Remove pictures already landed by this aborted import so repeated
+    // failures cannot accumulate orphaned image files.
     if (name === "") {
       exchange.sharing = null
+      exchange.discardLanded(job)
       exchange.fail(refusal || exchange.ctl.t("A picture in that board could not be read; nothing was imported"), "board")
       return
     }
     job.landed[job.names[job.at]] = name
+    if (job.landedFiles) job.landedFiles.push(name)
     job.at += 1
     exchange.nextSharedImage()
   }
@@ -254,7 +309,7 @@ Item {
     onSaveFailed: exchange.sharedImageDone("")
   }
 
-  Process {
+  BoardProcess {
     id: unbundle
     stdout: StdioCollector { id: unbundled; waitForEnd: true }
     onExited: function (code) {
@@ -289,15 +344,26 @@ Item {
     destination = path
     exportNote = exchange.omitPictures ? "without" : ""
     exchange.exportSeq += 1
+    var itemImages = []
+    for (let ei = 0; ei < exchange.ctl.items.count; ei++) {
+      const row = exchange.ctl.items.get(ei)
+      if (row && row.kind === "image" && Store.imageIsValid(row.isrc)) itemImages.push(row.isrc)
+    }
     exchange.snapshot = {
       id: exchange.exportSeq,
       board: exchange.ctl.currentBoard,
       destination: path,
       text: Store.writeFile(exchange.ctl.items, exchange.ctl.links, exchange.ctl.nextId),
-      names: Store.imageNames(exchange.ctl.items)
+      names: Store.imageNames(exchange.ctl.items),
+      itemImages: itemImages
     }
     if (exchange.omitPictures || exchange.snapshot.names.length === 0) {
       exchange.stageExport(exchange.snapshot, {})
+      return
+    }
+    if (exchange.snapshot.names.length > Store.MAX_BUNDLE_IMAGES) {
+      exchange.fail(exchange.ctl.t("This board has more than %1 pictures, more than a copy can carry · save a copy without its pictures instead",
+                                   Store.MAX_BUNDLE_IMAGES), "board")
       return
     }
     collect.forExport = exchange.snapshot.id
@@ -307,13 +373,18 @@ Item {
   }
 
   function stageExport(taken, images) {
+    var body = Store.withEmbeddedImages(taken.text, images)
+    if (!Store.fitsBoardBytes(body)) {
+      exchange.fail(exchange.ctl.t("This copy is %1 — too large to reimport · save a copy without its pictures instead",
+                                   exchange.ctl.tv(Store.TOO_LARGE)), "board")
+      return
+    }
     output.path = ""
     output.path = exchange.ctl.dataDir + "/.export-" + Date.now() + ".json"
-    var body = Store.withEmbeddedImages(taken.text, images)
     Qt.callLater(function () { output.setText(body) })
   }
 
-  Process {
+  BoardProcess {
     id: collect
     // Which export asked. An answer for an export that is no longer the one
     // running belongs to nothing and is dropped rather than published.
@@ -322,7 +393,7 @@ Item {
     onExited: function (code) {
       if (!exchange.snapshot || collect.forExport !== exchange.snapshot.id) return
       if (code !== 0) { exchange.fail(exchange.ctl.t("Could not read this board's pictures"), "board"); return }
-      var images = {}
+      var images = Object.create(null)
       var missing = 0
       var oversize = -1
       var lines = collected.text.split("\n")
@@ -347,6 +418,34 @@ Item {
         exchange.fail(exchange.ctl.tn("%1 picture this board names is missing from your library · save a copy without its pictures instead",
                                       "%1 pictures this board names are missing from your library · save a copy without its pictures instead",
                                       missing), "board")
+        return
+      }
+      // Enforce the same aggregate per-item pixel and repeated-byte limits
+      // import enforces so an accepted export never fails reimport.
+      exportBudget.forExport = exchange.snapshot.id
+      exportBudget.images = images
+      exportBudget.input = exchange.snapshot.itemImages.length ? exchange.snapshot.itemImages.join("\n") + "\n" : ""
+      exportBudget.command = exchange.ctl.fileCommand("imagebudget", [exchange.ctl.imagesDir])
+      exportBudget.stdinEnabled = true
+      exportBudget.running = true
+    }
+  }
+
+  BoardProcess {
+    id: exportBudget
+    property int forExport: 0
+    property var images: null
+    property string input: ""
+    onStarted: { exportBudget.write(exportBudget.input); exportBudget.stdinEnabled = false }
+    onExited: function (code) {
+      var images = exportBudget.images
+      exportBudget.images = null
+      if (!exchange.snapshot || exportBudget.forExport !== exchange.snapshot.id) return
+      if (code !== 0) {
+        exchange.fail(code === 7
+          ? exchange.ctl.t("This board's pictures exceed 40 megapixels in total · save a copy without its pictures instead")
+          : code === 12 ? exchange.ctl.t("This board's repeated pictures exceed 32 MiB of image data · save a copy without its pictures instead")
+          : exchange.ctl.t("This board's picture dimensions could not be checked · save a copy without its pictures instead"), "board")
         return
       }
       exchange.exportNote = "with"
@@ -378,15 +477,22 @@ Item {
   // One paste, two possible clipboards. The picture is asked for first: if a
   // copy carries both an image and its text fallback, the image is the thing
   // that was copied.
-  function paste() {
-    if (clipboard.running || imageGrab.running || !exchange.ctl.canEdit) return
-    pastePane = exchange.ctl
-    pasteBoard = exchange.ctl.currentBoard
-    pasteShown = exchange.ctl.docSerial
+  function paste(pane) {
+    var target = pane || exchange.ctl
+    if (clipboard.running || imageGrab.running || !target || !target.canEdit) return
+    pastePane = target
+    pasteBoard = target.currentBoard
+    pasteShown = target.docSerial
     pasteForField = false
     pasteField = null
-    imageGrab.command = exchange.ctl.fileCommand("clipimage", [exchange.ctl.imagesDir, "paste-" + Date.now()])
+    imageGrab.command = target.fileCommand("clipimage", [target.imagesDir, "paste-" + Date.now()])
     imageGrab.running = true
+  }
+
+  function pasteFailed(message) {
+    var pane = exchange.pastePane
+    if (pane && pane !== exchange.ctl && typeof pane.report === "function") pane.report(message, "paste")
+    else exchange.failed(message, "paste")
   }
 
   // Text for a field being typed in: a note, the command list, find, or the
@@ -453,6 +559,7 @@ Item {
     field.remove(from, to)
     field.insert(from, insert)
     field.cursorPosition = from + insert.length
+    if (pane.failureKind === "paste") pane.clearFailure()
   }
 
   FileView {
@@ -470,7 +577,7 @@ Item {
     }
     onSaved: {
       if (exchange.operation === "publish" || exchange.operation === "copy") {
-        publish.command = exchange.ctl.fileCommand("publish", [exchange.ctl.boardsDir, exchange.baseName, output.path])
+        publish.command = exchange.ctl.fileCommand("publish", [exchange.ctl.boardsDir, exchange.baseName, output.path, exchange.ctl.versionsDir || ""])
         publish.running = true
       } else {
         publish.command = exchange.ctl.fileCommand("export",
@@ -484,6 +591,7 @@ Item {
     stdout: StdioCollector { id: published; waitForEnd: true }
     onExited: function(code) {
       if (code !== 0) { exchange.fail(exchange.ctl.t("Could not save there; choose a location outside the app data folder"), "board"); return }
+      exchange.pendingLanded = []
       // Completion signals still belong to the pane that started this operation.
       try {
         if (exchange.operation === "copy") exchange.copied(published.text)
@@ -497,27 +605,48 @@ Item {
   // Copying out. One picture on its own goes as the picture, so it can be
   // pasted into anything that takes an image; anything else goes as text,
   // because that is what the rest of an item is.
-  function copyItems(indices) {
+  // Clipboard work can overlap a file operation. Its owner is independent
+  // of both the active pane and the pane held for that operation.
+  property var copyPane: null
+  function copyItems(pane, indices) {
     if (copyProc.running || copyImageProc.running) return
     if (indices.length === 1) {
-      var only = exchange.ctl.items.get(indices[0])
+      var only = pane.items.get(indices[0])
       if (only.kind === "image" && only.isrc !== "") {
+        exchange.copyPane = pane
         copyImageProc.command = exchange.ctl.fileCommand("clipcopyimage",
           [exchange.ctl.imagesDir, only.isrc])
         copyImageProc.running = true
         return
       }
     }
-    var text = Store.copyText(exchange.ctl.items, indices)
-    if (text === "") { exchange.finished(exchange.ctl.t("nothing written on it to copy"), ""); return }
+    copyPlainText(pane, Store.copyText(pane.items, indices), indices.length)
+  }
+
+  function copyLabel(pane, text) {
+    if (copyProc.running || copyImageProc.running) return
+    copyPlainText(pane, text, 1)
+  }
+
+  function copyPlainText(pane, text, count) {
+    if (text === "") { pane.flash(exchange.ctl.t("nothing written on it to copy"), ""); return }
+    exchange.copyPane = pane
     copyProc.command = exchange.ctl.fileCommand("clipcopy", [])
     copyProc.contents = text
-    copyProc.copied = indices.length
+    copyProc.copied = count
     copyProc.stdinEnabled = true
     copyProc.running = true
   }
 
-  Process {
+  function copyResult(code, message) {
+    var pane = exchange.copyPane
+    exchange.copyPane = null
+    if (!pane) return
+    if (code === 0) pane.flash(message, "copy")
+    else pane.report(message, "copy")
+  }
+
+  BoardProcess {
     id: copyProc
     property int copied: 0
     property string contents: ""
@@ -529,16 +658,15 @@ Item {
     }
     onExited: function (code) {
       copyProc.contents = ""
-      if (code !== 0) exchange.failed(exchange.ctl.t("Could not reach the clipboard"), "copy")
-      else exchange.finished(exchange.ctl.tn("Copied", "Copied %1 items", copyProc.copied), "copy")
+      exchange.copyResult(code, code === 0 ? exchange.ctl.tn("Copied", "Copied %1 items", copyProc.copied)
+                                           : exchange.ctl.t("Could not reach the clipboard"))
     }
   }
 
-  Process {
+  BoardProcess {
     id: copyImageProc
     onExited: function (code) {
-      if (code === 0) exchange.finished(exchange.ctl.t("Picture copied"), "copy")
-      else exchange.failed(exchange.ctl.t("Could not copy that picture"), "copy")
+      exchange.copyResult(code, code === 0 ? exchange.ctl.t("Picture copied") : exchange.ctl.t("Could not copy that picture"))
     }
   }
 
@@ -601,7 +729,16 @@ Item {
     imageImport.running = true
   }
 
-  Process {
+  // Shared helper exit codes for dropped and pasted pictures (BoardFiles.sh).
+  function dropPictureError(code, fallback) {
+    if (code === 6) return exchange.ctl.t("A picture of that name is already there")
+    if (code === 7) return exchange.ctl.t("That picture has too many pixels to put on a board")
+    if (code === 9) return exchange.ctl.t("That picture carries compressed text, which a board will not load")
+    if (code === 11) return exchange.ctl.t("That picture carries a compressed colour profile, which a board will not load")
+    return fallback
+  }
+
+  BoardProcess {
     id: imageImport
     stdout: StdioCollector { id: importedName; waitForEnd: true }
     onExited: function (code) {
@@ -614,54 +751,42 @@ Item {
       // anywhere, least of all wherever the keyboard is now.
       if (code === 0 && importedName.text && exchange.dropRefusal(done, 1) !== "") { exchange.nextDrop(done); return }
       if (code === 0 && importedName.text) done.pane.imageDropped(importedName.text, done.x, done.y)
-      // 5 is the helper's way of saying the file is too big to put on a board,
-      // which is worth saying differently from "that is not a picture".
-      else if (code === 5) exchange.dropReport(done, exchange.ctl.t("That file is too large to put on a board"))
-      // Its own answer, because the file can be tiny: what is too big is what
-      // it decodes to, and "too large" over a hundred-kilobyte file reads as a
-      // bug rather than as a limit.
-      else if (code === 7)
-        exchange.dropReport(done, exchange.ctl.t("That picture has too many pixels to put on a board"))
-      // 6 needs two pictures to arrive in the same millisecond, but saying the
-      // wrong thing about it would be worse than the line it costs.
-      else if (code === 6) exchange.dropReport(done, exchange.ctl.t("A picture of that name is already there"))
-      // 9: text inside the picture that would be inflated, in the shell, to
-      // far more than the file's size. BoardFiles.sh says why.
-      else if (code === 9) exchange.dropReport(done, exchange.ctl.t("That picture carries compressed text, which a board will not load"))
-      else if (code === 11) exchange.dropReport(done, exchange.ctl.t("That picture carries a compressed colour profile, which a board will not load"))
-      else exchange.dropReport(done, exchange.ctl.t("That is not an image this can read"))
+      else exchange.dropReport(done, code === 5 ? exchange.ctl.t("That file is too large to put on a board")
+        : exchange.dropPictureError(code, exchange.ctl.t("That is not an image this can read")))
       exchange.nextDrop()
     }
   }
 
-  Process {
+  BoardProcess {
     id: imageGrab
     stdout: StdioCollector { id: grabbed; waitForEnd: true }
     onExited: function (code) {
-      if (!exchange.pastePane.stillShows(exchange.pasteBoard, exchange.pasteShown)) { exchange.failed(exchange.ctl.t("Board changed; paste again"), "paste"); return }
+      if (!exchange.pastePane || !exchange.pastePane.stillShows(exchange.pasteBoard, exchange.pasteShown)) {
+        exchange.pasteFailed(exchange.ctl.t("Board changed; paste again"))
+        return
+      }
       // 4 is the script's way of saying the clipboard holds no picture, which
       // is not a failure: text is the other thing it could be holding.
       if (code === 4) { clipboard.running = true; return }
-      if (code === 5) { exchange.failed(exchange.ctl.t("Clipboard image exceeds 32 MiB"), "paste"); return }
-      if (code === 8) { exchange.failed(exchange.ctl.t("Clipboard image is invalid or could not be read"), "paste"); return }
-      if (code === 6) { exchange.failed(exchange.ctl.t("A picture of that name is already there"), "paste"); return }
-      if (code === 7) { exchange.failed(exchange.ctl.t("That picture has too many pixels to put on a board"), "paste"); return }
-      if (code === 9) { exchange.failed(exchange.ctl.t("That picture carries compressed text, which a board will not load"), "paste"); return }
-      if (code === 11) { exchange.failed(exchange.ctl.t("That picture carries a compressed colour profile, which a board will not load"), "paste"); return }
-      if (code !== 0 || !grabbed.text) { exchange.failed(exchange.ctl.t("Could not read the clipboard image"), "paste"); return }
-      exchange.pastePane.imagePasted(grabbed.text)
+      if (code === 0 && grabbed.text) { exchange.pastePane.imagePasted(grabbed.text); return }
+      exchange.pasteFailed(code === 5 ? exchange.ctl.t("Clipboard image exceeds 32 MiB")
+        : code === 8 ? exchange.ctl.t("Clipboard image is invalid or could not be read")
+        : exchange.dropPictureError(code, exchange.ctl.t("Could not read the clipboard image")))
     }
   }
-  Process {
+  BoardProcess {
     id: clipboard
     // Staged in the plugin's own folder, which only its owner can enter.
     command: exchange.ctl.fileCommand("cliptext", [exchange.ctl.dataDir])
     stdout: StdioCollector { id: pasted; waitForEnd: true }
     onExited: function(code) {
       if (exchange.pasteForField) { exchange.fieldPasted(code, pasted.text); return }
-      if (code === 5) { exchange.failed(exchange.ctl.t("Clipboard text exceeds 1 MiB"), "paste"); return }
-      if (code !== 0) { exchange.failed(exchange.ctl.t("Clipboard has no available text"), "paste"); return }
-      if (!exchange.pastePane.stillShows(exchange.pasteBoard, exchange.pasteShown)) { exchange.failed(exchange.ctl.t("Board changed; paste again"), "paste"); return }
+      if (code === 5) { exchange.pasteFailed(exchange.ctl.t("Clipboard text exceeds 1 MiB")); return }
+      if (code !== 0) { exchange.pasteFailed(exchange.ctl.t("Clipboard has no available text")); return }
+      if (!exchange.pastePane || !exchange.pastePane.stillShows(exchange.pasteBoard, exchange.pasteShown)) {
+        exchange.pasteFailed(exchange.ctl.t("Board changed; paste again"))
+        return
+      }
       exchange.pastePane.pasteText(pasted.text)
     }
   }

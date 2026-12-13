@@ -15,6 +15,37 @@ Item {
   property string damageReason: ""
   property string saveError: ""
   property string lastSavedText: ""
+  // A file notification compares the screen both before and after the
+  // locked read. Until the first model change the normalized bytes made
+  // by finishLoad still describe it exactly. A drag and a change made by
+  // another pane count even if neither has asked for a save. Once changed,
+  // keep taking fresh snapshots all the way through conflict resolution.
+  property bool unchangedSinceLoad: false
+  Connections {
+    target: session.ctl.items
+    enabled: session.unchangedSinceLoad
+    function onDataChanged() { session.unchangedSinceLoad = false }
+    function onRowsInserted() { session.unchangedSinceLoad = false }
+    function onRowsRemoved() { session.unchangedSinceLoad = false }
+    function onRowsMoved() { session.unchangedSinceLoad = false }
+    function onModelReset() { session.unchangedSinceLoad = false }
+  }
+  Connections {
+    target: session.ctl.links
+    enabled: session.unchangedSinceLoad
+    function onDataChanged() { session.unchangedSinceLoad = false }
+    function onRowsInserted() { session.unchangedSinceLoad = false }
+    function onRowsRemoved() { session.unchangedSinceLoad = false }
+    function onRowsMoved() { session.unchangedSinceLoad = false }
+    function onModelReset() { session.unchangedSinceLoad = false }
+  }
+  Connections {
+    target: session.ctl
+    function onNextIdChanged() { session.unchangedSinceLoad = false }
+  }
+  function comparisonText() {
+    return session.unchangedSinceLoad ? session.lastSavedText : session.ctl.fileText()
+  }
   // The file as it was read, while that differs from what this would write: a
   // board with an old history, or one laid out by hand. Until this session
   // writes the board, those bytes on disk are still its own, whatever their
@@ -43,10 +74,18 @@ Item {
   // produced, or what checking the path before opening it reported. A write
   // that does not still find this refuses rather than replacing it.
   property string revision: ""
+  // True only for a board opened from a missing file that has not yet been
+  // saved: its first commit clears any leftover versions folder under its name.
+  // An existing open board recreated after external deletion keeps its versions.
+  property bool freshBoard: false
+  // Set when the user deliberately empties a previously non-empty board so a
+  // ctrl+s retry after a failed write or stale peek is not blocked by the
+  // accidental-empty guard.
+  property bool emptyAllowed: false
   property bool forceNextSave: false
   // When the oldest edit not yet written was made, or 0 when there is none.
   property real waitingSince: 0
-  readonly property bool diskReading: diskRead.running
+  readonly property bool diskReading: diskRead.running || (diskPeek.running && diskPeek.stale) || diskPeek.againStale !== ""
   readonly property bool canEdit: boardLoaded && !damaged && pendingBoard === null && !diskReading
   readonly property bool busy: persistence.busy || diskReading
 
@@ -80,6 +119,7 @@ Item {
       session.ctl.decideConflict()
       return
     }
+    if (session.ctl.pointerOwner) session.ctl.pointerOwner.finishPointerEdit(true)
     session.flushSave()
     // A slow write only delays the switch; it runs once the write completes.
     // failedSave() drops the queued switch if the write fails instead.
@@ -88,11 +128,15 @@ Item {
       return
     }
     if (session.saveError !== "") return
+    if (typeof session.ctl.switchToExisting === "function" && session.ctl.switchToExisting(path)) return
     session.createWhenLoaded = fresh === true
     session.clearConflict()
     session.resolving = ""
     session.forceNextSave = false
     session.revision = ""
+    session.freshBoard = false
+    session.emptyAllowed = false
+    if (!persistence.busy) persistence.contents = ""
     session.loadedText = ""
     session.versions = []
     session.pendingRestore = ""
@@ -126,7 +170,9 @@ Item {
     // is the only safe answer: a debounced keystroke must not be what decides
     // whose version survives.
     if (session.conflict) return
-    if (session.ctl.items.count === 0 && session.lastSavedCount > 0 && allowEmpty !== true) return
+    if (session.ctl.items.count > 0) session.emptyAllowed = false
+    else if (allowEmpty === true) session.emptyAllowed = true
+    if (session.ctl.items.count === 0 && session.lastSavedCount > 0 && allowEmpty !== true && !session.emptyAllowed) return
     if (persistence.busy) return // Completion serializes the latest model again.
     session.waitingSince = 0
     var text = session.ctl.fileText()
@@ -140,7 +186,8 @@ Item {
                      session.ctl.boardsDir, session.ctl.backupsDir,
                      session.ctl.lockPathFor(session.ctl.currentBoard),
                      session.forceNextSave ? "-" : session.revision,
-                     session.ctl.versionsPathFor(session.ctl.currentBoard), session.ctl.versionsDir, false)
+                     session.ctl.versionsPathFor(session.ctl.currentBoard), session.ctl.versionsDir, false,
+                     session.freshBoard && !session.forceNextSave && session.revision === "")
     session.forceNextSave = false
   }
 
@@ -182,6 +229,7 @@ Item {
     }
     // What is on screen is written first: going back replaces the file, and
     // the board as it was is kept from the file.
+    if (session.ctl.pointerOwner) session.ctl.pointerOwner.finishPointerEdit(true)
     session.flushSave()
     if (persistence.busy) { session.pendingRestore = name; return }
     session.pendingRestore = ""
@@ -249,6 +297,9 @@ Item {
     // two serialise the same — which two empty boards always do, so creating a
     // board straight after switching away from an empty one wrote nothing.
     if (path === session.ctl.boardPath) {
+      session.unchangedSinceLoad = false
+      session.freshBoard = false
+      session.emptyAllowed = false
       session.lastSavedText = text
       session.lastSavedCount = session.savingCount
       session.loadedText = ""
@@ -256,14 +307,20 @@ Item {
     // Always compare the latest model after completion: edits made while the
     // writer was busy are coalesced here without a separate pending flag.
     session.save(true)
-    if (!persistence.busy && session.pendingBoard !== null) {
-      var next = session.pendingBoard
+    session.drainPending()
+  }
+
+  function drainPending() {
+    if (persistence.busy || session.diskReading || session.conflict) return
+    if (session.pendingBoard !== null) {
+      const next = session.pendingBoard
       session.pendingBoard = null
       session.pendingRestore = ""
       session.openBoard(next.path, next.fresh)
+      return
     }
     // Going back was waiting for this write.
-    if (!persistence.busy && session.pendingRestore !== "") session.restoreVersion(session.pendingRestore)
+    if (session.pendingRestore !== "") session.restoreVersion(session.pendingRestore)
   }
 
   function failedSave(message) {
@@ -282,8 +339,9 @@ Item {
   // The write was refused because the file is no longer the revision this
   // session last saw. Nothing was written and the text is still in hand, so
   // the only question is whether what is there now is really someone else's.
+  // Keep the previous revision until peek returns both its descriptor's
+  // revision and bytes and reconciliation proves that disk copy is ours.
   function staleSave(path, revision) {
-    session.revision = revision
     if (path !== session.ctl.boardPath) return
     // The revision says how big what is there now is. Larger than a board may
     // be, it is not read to find out whose it is: it is not this session's.
@@ -292,29 +350,58 @@ Item {
       session.raiseConflict(session.largeOnDisk())
       return
     }
-    var raw = session.readDisk()
+    session.peekDisk(true, path)
+  }
+
+  function reconcileStale(board, path, peekRevision, raw) {
+    if (board !== session.ctl.currentBoard || path !== session.ctl.boardPath) {
+      session.resolving = ""
+      return
+    }
     var mine = session.ctl.fileText()
     session.resolving = ""
+    // The open board's file went missing externally: recreate it against an
+    // empty revision while keeping freshBoard false so existing versions stay.
+    if (raw === "" && peekRevision === "") {
+      session.revision = ""
+      session.freshBoard = false
+      session.unchangedSinceLoad = false
+      session.lastSavedText = ""
+      session.lastSavedCount = 0
+      session.save(true)
+      session.drainPending()
+      return
+    }
     // Not a version this session knows about: someone else wrote it, and only
-    // a person can say which of the two survives.
-    if (raw !== session.lastSavedText && raw !== session.loadedText && raw !== persistence.contents && raw !== mine) {
+    // a person can say which of the two survives. Empty sentinels never match.
+    var known = raw !== "" && (
+      (session.lastSavedText !== "" && raw === session.lastSavedText) ||
+      (session.loadedText !== "" && raw === session.loadedText) ||
+      (persistence.contents !== "" && raw === persistence.contents) ||
+      raw === mine
+    )
+    if (!known) {
       session.raiseConflict()
       return
     }
     // Ours after all — a revision read before the file had settled, or a write
-    // recorded late. The baseline moves to what is actually there, and
-    // anything still unsaved is written again against the revision it has.
+    // recorded late. Adopt the revision of the descriptor peek actually read.
+    session.revision = peekRevision
+    session.freshBoard = false
     var data = Store.readFile(raw)
+    session.unchangedSinceLoad = false
     session.lastSavedText = raw
     session.lastSavedCount = data ? data.items.length : 0
     session.save(true)
+    session.drainPending()
   }
 
   // Nothing of the disk version is kept: whichever way out is chosen reads the
   // file again, with the revision that goes with what it reads.
   function raiseConflict(message) {
-    // A refused switch is cancelled; resolving stays on the current board.
+    // A refused switch or restore is cancelled; resolving stays on the current board.
     session.pendingBoard = null
+    session.pendingRestore = ""
     session.restoredTo = ""
     session.conflict = true
     session.ctl.flash(message || session.ctl.t("Board changed on disk · ctrl+s to choose which version to keep"))
@@ -346,20 +433,29 @@ Item {
   }
 
   // Called once a copy of the local edits has actually been written. The board
-  // then takes the version from disk, so both survive and neither is guessed.
-  function keptAsCopy(name) {
+  // then takes the version from disk only if local edits have not moved on
+  // since that copy was captured, so neither version is guessed or lost.
+  function keptAsCopy(name, savedText, board) {
+    if (board !== undefined && board !== session.ctl.currentBoard) return
     session.conflict = true
-    session.useDisk()
+    if (savedText !== undefined && session.ctl.fileText() !== savedText) {
+      session.raiseConflict()
+      session.ctl.flash(session.ctl.t("Your version was saved as %1", name))
+      return
+    }
+    session.requestDisk(true, savedText)
     session.ctl.flash(session.ctl.t("Your version was saved as %1", name))
   }
 
   // The helper reads bytes and their revision under the same lock as commits.
   // Keep the originating board and local text with the request; a late answer
   // must never replace a different board or edits made after the read began.
-  function requestDisk(resolve) {
+  function requestDisk(resolve, expectedText) {
     if (session.diskReading || persistence.busy) return
     diskRead.board = session.ctl.currentBoard
-    diskRead.localText = session.ctl.fileText()
+    // compareDisk has just proved the screen equals lastSavedText. Only a
+    // conflict choice can start a read with unsaved edits on screen.
+    diskRead.localText = expectedText !== undefined ? expectedText : (resolve ? session.ctl.fileText() : session.lastSavedText)
     diskRead.resolve = resolve
     diskRead.command = session.ctl.fileCommand("snapshot",
       [session.ctl.boardPath, session.ctl.lockPathFor(session.ctl.currentBoard), session.ctl.boardsDir])
@@ -376,12 +472,13 @@ Item {
       session.diskReadFailed(board)
       return
     }
-    var mine = session.ctl.fileText()
+    var mine = resolve ? session.ctl.fileText() : session.comparisonText()
     if (mine !== localText || (!resolve && (session.conflict || mine !== session.lastSavedText))) {
       session.raiseConflict()
       return
     }
     session.pendingBoard = null
+    session.pendingRestore = ""
     session.revision = result.slice(0, split)
     session.clearConflict()
     session.loadBoard(raw, false, read)
@@ -395,6 +492,7 @@ Item {
   function diskReadFailed(board, why) {
     if (board !== session.ctl.currentBoard) return
     session.pendingBoard = null
+    session.pendingRestore = ""
     session.saveError = session.ctl.t("%1; local edits kept — ctrl+s to retry", why || session.ctl.t("Could not read the disk version"))
     session.ctl.flash(session.saveError)
   }
@@ -435,6 +533,9 @@ Item {
     // never got that far, and says so (Store.jsonFits).
     var admitted = read ? Store.admitRead(read) : Store.admitBoard(raw)
     var data = admitted.data
+    session.unchangedSinceLoad = false
+    session.emptyAllowed = false
+    if (!persistence.busy) persistence.contents = ""
     session.ctl.items.clear()
     session.ctl.links.clear()
     session.damaged = !data && !missing
@@ -449,9 +550,14 @@ Item {
     // Read from disk, so a picture it draws may have changed under its name
     // since it was checked: each is checked again before it is drawn.
     if (data) session.ctl.recheckPictures(Store.pictureNames(data.items))
-    session.filling = { serial: session.ctl.loadSerial, raw: raw, data: data,
+    session.openedShare = 0
+    session.filling = { serial: session.ctl.loadSerial, raw: raw, data: data, missing: missing === true,
                         rows: data ? Store.itemModelRows(data.items) : [], at: 0 }
-    session.fillMore()
+    // On a file full of long notes, parsing and making the normalized
+    // snapshot can each occupy a frame. Keep the board read-only between
+    // them, under the same load serial and cancellation as any other slice.
+    if (data && raw.length >= 1024 * 1024) fillTimer.restart()
+    else session.fillMore()
   }
 
   // The load under way, or null: its rows, and how many are in.
@@ -479,10 +585,10 @@ Item {
     session.openedShare = f.rows.length > 0 ? f.at / f.rows.length : 1
     if (f.at < f.rows.length) { fillTimer.restart(); return }
     session.filling = null
-    session.finishLoad(f.raw, f.data)
+    session.finishLoad(f.raw, f.data, f.missing)
   }
 
-  function finishLoad(raw, data) {
+  function finishLoad(raw, data, missing) {
     if (data) {
       Store.fillLinks(session.ctl.links, session.ctl.items, data.links)
       session.ctl.nextId = Store.nextFreeId(session.ctl.items, data.nextId)
@@ -498,6 +604,8 @@ Item {
     session.ctl.resetSelection(false)
     session.lastSavedCount = session.ctl.items.count
     // A damaged board is displayed empty but stays read-only.
+    session.unchangedSinceLoad = !!data && !session.damaged
+    session.freshBoard = missing === true && !session.damaged
     session.lastSavedText = data && !session.damaged ? session.ctl.fileText() : ""
     session.loadedText = session.lastSavedText !== "" && raw !== session.lastSavedText ? raw : ""
     session.boardLoaded = !session.damaged
@@ -520,51 +628,85 @@ Item {
   // command line writes boards too. Without watching it, the two ends overwrite
   // each other in silence: the shell keeps its own copy in memory and the next
   // keystroke saves it over whatever arrived.
-  function readDisk() {
-    reader.path = ""
-    reader.path = session.ctl.boardPath
-    reader.reload()
-    reader.waitForJob()
-    return reader.text()
-  }
-
-  // What changed on disk is read on the shell's thread, whole, so how big it
-  // is is asked first, of the helper. A notification that arrives while that
-  // is being asked is asked about again afterwards rather than dropped, and so
-  // is one that arrives while the board is still opening: what is going in was
-  // read before it, and a large board takes seconds to fill.
+  //
+  // Every read goes through the helper's bounded open_plain descriptor (peek):
+  // never a separate stat followed by an unbounded blocking FileView read on
+  // the shell's thread. A helper failure fails closed and preserves local edits.
   function externalWrite() {
     if (session.opening) { session.changedWhileOpening = true; return }
     if (!session.boardLoaded || session.pendingBoard !== null || session.conflict) return
-    session.measureDisk()
+    session.peekDisk(false, "")
   }
 
-  function measureDisk() {
-    if (diskSize.running) { diskSize.again = true; return }
-    diskSize.board = session.ctl.currentBoard
-    diskSize.command = session.ctl.fileCommand("filesize", [session.ctl.boardPath])
-    diskSize.running = true
+  function peekDisk(stale, path) {
+    if (diskPeek.running) {
+      if (stale) diskPeek.againStale = path
+      else diskPeek.again = true
+      return
+    }
+    diskPeek.board = session.ctl.currentBoard
+    diskPeek.stale = stale === true
+    diskPeek.path = path || ""
+    diskPeek.command = session.ctl.fileCommand("peek", [session.ctl.boardPath, session.ctl.boardsDir])
+    diskPeek.running = true
   }
 
-  function measuredDisk(board, bytes) {
+  function diskPeeked(board, stale, path, code, payload) {
+    var peekRevision = ""
+    var raw = ""
+    if (code === 0 && payload !== "") {
+      const split = payload.indexOf("\n")
+      if (split <= 0) {
+        if (stale) {
+          session.resolving = ""
+          session.pendingRestore = ""
+        }
+        session.diskReadFailed(board)
+        return
+      }
+      peekRevision = payload.slice(0, split)
+      raw = payload.slice(split + 1)
+    }
+    if (stale) {
+      if (code === 5) {
+        session.resolving = ""
+        session.pendingRestore = ""
+        if (board === session.ctl.currentBoard && path === session.ctl.boardPath) session.raiseConflict(session.largeOnDisk())
+        return
+      }
+      if (code !== 0) {
+        session.resolving = ""
+        session.pendingRestore = ""
+        session.diskReadFailed(board)
+        return
+      }
+      session.reconcileStale(board, path, peekRevision, raw)
+      return
+    }
     if (board !== session.ctl.currentBoard) return
     if (!session.boardLoaded || session.pendingBoard !== null || session.conflict) return
-    if (bytes > Store.MAX_BOARD_BYTES) {
+    if (code === 5) {
       session.raiseConflict(session.largeOnDisk())
       return
     }
-    var raw = session.readDisk()
+    if (code !== 0) {
+      session.diskReadFailed(board)
+      return
+    }
     if (raw === "") return
     // Our own writes arrive here as well, and the content is what tells them
     // apart. Comparing text rather than watching the writer means a
-    // notification that arrives late is still recognised as ours.
+    // notification that arrives late is still recognised as ours. Only match
+    // persistence.contents while a write is actually in flight so restoring an
+    // earlier version cannot be ignored against a stale completed save.
     //
     // The two texts already in hand are asked first. Nearly every notification
     // is the save that just landed, and writing the board out again only to
     // recognise it cost as much as the save had: 31ms on a 3000-item board,
     // after every save, on the shell's thread.
-    if (raw === session.lastSavedText || raw === session.loadedText || raw === persistence.contents) return
-    var mine = session.ctl.fileText()
+    if (raw === session.lastSavedText || (session.loadedText !== "" && raw === session.loadedText)
+        || (persistence.busy && raw === persistence.contents)) return
+    var mine = session.comparisonText()
     if (raw === mine) return
     if (mine === session.lastSavedText) {
       // Nothing unsaved on screen, so the newer version simply wins: a board
@@ -576,26 +718,27 @@ Item {
   }
 
   BoardFileProcess {
-    id: diskSize
+    id: diskPeek
     property string board: ""
+    property bool stale: false
+    property string path: ""
     property bool again: false
-    stdout: StdioCollector { id: diskBytes; waitForEnd: true }
+    property string againStale: ""
+    stdout: StdioCollector { id: diskPeekBytes; waitForEnd: true }
     onExited: function (code) {
-      // A file that is not there answers 0, and reading it then reads nothing.
-      var bytes = code === 0 ? Number(diskBytes.text) : 0
-      session.measuredDisk(diskSize.board, isFinite(bytes) ? bytes : 0)
-      if (diskSize.again) {
-        diskSize.again = false
+      var b = diskPeek.board, s = diskPeek.stale, p = diskPeek.path
+      diskPeek.stale = false
+      diskPeek.path = ""
+      session.diskPeeked(b, s, p, code, diskPeekBytes.text)
+      if (diskPeek.againStale !== "") {
+        const nextPath = diskPeek.againStale
+        diskPeek.againStale = ""
+        session.peekDisk(true, nextPath)
+      } else if (diskPeek.again) {
+        diskPeek.again = false
         session.externalWrite()
       }
     }
-  }
-
-  FileView {
-    id: reader
-    blockLoading: true
-    blockAllReads: true
-    printErrors: false
   }
 
   BoardPersistence {

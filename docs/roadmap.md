@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated 2026-11-22. This is the current release direction. The dated
+Updated 2026-12-13. This is the current release direction. The dated
 [architecture review](architecture-review-0.4.5.md) and
 [competitor analysis](competitor-analysis-0.4.5.md) explain the findings behind it.
 
@@ -34,17 +34,10 @@ and a security pass; the [changelog](../CHANGELOG.md) has each one.
 - **Reads from slow storage:** a board read blocks the shell for as long as the
   read takes. 1ms on a local disk; network storage is unmeasured.
 - CI rejecting new lint diagnostics.
-- **Opening time:** a board of 5,000 notes takes 6 to 11 seconds to open, and
-  about half a minute when every note has a long preview; it is read-only
-  until then.
-- **Stalls the hostile boards still measure** (`KNOWN` in `tests/hostile.js`):
-  checking a 32 MB board's text before reading it takes 1.3 to 2.5 seconds.
-- **20,000 connectors on screen** take about a second a frame at 100%,
-  nearly all of it rasterising translucent lines on the CPU; drawing them
-  opaque is a third of that but changes how crossings look
-  ([performance.md](performance.md#connectors-and-patterns-drawn-less--2026-10-25)).
-- **A zoom draws both canvases again**, at the board's full size in device
-  pixels, and so does a pan once a connector reaches past the view.
+- **Very large files.** Old histories and boards filled with long notes
+  still have pauses above the 500 ms goal. The 5,000-note preview case
+  became editable in about four seconds in the
+  [December tests](performance.md#after-the-performance-fixes).
 
 These are planned. Completed changes are recorded in the changelog.
 
@@ -160,11 +153,11 @@ line. The panels and header are drawn with the Omarchy UI kit
 (omacom/omarchy-ui); the header's icons can be clicked, and the help names the
 installed version. See the changelog for the complete list.
 
-## Next maintenance pass
+## Maintenance measurements from October 2026
 
-Measured on 2026-10-19, on the machine in
-[performance.md](performance.md#baseline-environment--2026-09-30). Making
-each probe an instrument comes before the change it measures.
+These results use the [October setup](performance.md#targets--2026-10-26).
+The [0.7 baseline](connector-editing-plan.md#baseline) revisits the connector
+measurements on the current checkout.
 
 - **Large files read again: shipped in 0.5.2.** An external reload
   went through `acceptDisk`, which read the text with `readFile`, then
@@ -197,48 +190,29 @@ each probe an instrument comes before the change it measures.
   boards meet them. Eleven boards miss: 5,000 long previews take 28 to 32
   seconds to become editable; reading a board of long notes again holds the
   shell up to 1.4 seconds, the `jsonFits` walk at 32 MB 1.6, the first frame
-  of 20,000 connectors 1.3, and joined emoji 0.6. The 2-second default and
-  the 4-second exceptions, tripled in CI, stay the regression ceilings.
+  of 20,000 connectors 1.3, and joined emoji 0.6. These October tests used
+  a 2-second default with exceptions. The December runner holds every board
+  to the 2-second ceiling, tripled in CI.
   Accept a performance change against the targets, measured back to back.
 
-## 0.7 — Editable, labeled connectors
+## 0.7.0 — Editable, labeled connectors
 
-Make relationships useful in a decision diagram: connect “Ready?” to “Ship”,
-label the arrow “yes”, and select it to edit, reverse or remove it.
+Shipped. [Select a connector](guide.md#connectors) on the canvas
+or through **Connections…** on either endpoint. Edit its label, reverse it or
+remove it in one undo step. The CLI, portable copies and PNGs carry the labels.
+Only a board with a nonempty label needs format 9.
 
-Planned scope:
-
-- Labels that fit how connectors are drawn once the maintenance pass has made
-  that cheaper; they need not be drawn the same way. A label on each of
-  20,000 connectors adds to the cost measured there.
-- Optional plain-text labels that stay attached when items move.
-- Confirm the labeled-arrow workflow is useful before committing to the full
-  feature. Define per-label and aggregate text limits, and bounded work for
-  drawing and pointer selection, before adding a field to the board format.
-- Pointer selection of individual connectors and a keyboard-accessible list
-  of connections for the selected item.
-- Named actions to edit a label, reverse a connector and remove it.
-- Retain the destination-selection and explicit-confirmation behavior already
-  implemented on `dev` when adding connector labels and individual selection.
-- Preserve the existing keyboard workflow and straight connectors.
-
-Completion checks:
-
-- Keyboard and pointer paths both work, including cancellation and read-only
-  boards; each completed edit is one undo step.
-- Labels survive save/reload, duplication, portable board exchange and PNG
-  export in every supported palette.
-- Old boards load with empty labels. A new board-format version prevents older
-  plugin versions from silently discarding labels.
-- Labels and selection remain legible at low and high zoom, in both window modes.
-- The `max-links` hostile board, every connector labeled at the chosen text
-  limits, meets explicit opening and interaction targets from the maintenance
-  pass; merely retaining the existing six-second exception is insufficient.
-  Cover one-past-limit refusals, repeated pan/zoom/drag, picking and export too.
+The [opening and interaction checks](performance.md#after-the-performance-fixes)
+met the release targets, and the 0.7.0 security and adversarial sweep hardened
+reloads, exports/imports, helper lifecycle and CLI parsing (see the
+[changelog](../CHANGELOG.md#070--2026-12-13) and
+[security review](security-review.md#070-release-screen--2026-12-13)). The
+[0.7 plan](connector-editing-plan.md) records the manual checks still worth
+observing in real sessions.
 
 ## Later candidates
 
-Revisit these after 0.5 and feedback from real use:
+Revisit these after the connector work and feedback from real use.
 
 - Copy and paste board objects between boards, preserving layout and connections.
 - Persistent groups with explicit membership.

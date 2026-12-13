@@ -122,6 +122,90 @@ try {
   }
 
   {
+    const file = path.join(dir, 'decision.json')
+    run('new', file, '--note', 'Ready?', '--note', 'Ship')
+    const apply = (ops, ...flags) => pipe(JSON.stringify(ops), 'apply', file, '-', ...flags)
+    const label = (text, from = 2, to = 1) => ({ op: 'setLinkLabel', args: [from, to, text] })
+    const first = apply([{ op: 'link', args: [1, 2] }, label(' yes\r\n<approved>\té ')])
+    assert.equal(first.status, 0, first.raw)
+    assert.equal(first.out.bytes, fs.statSync(file).size)
+    const full = run('inspect', file, '--full').out
+    assert.equal(full.version, 9)
+    assert.deepEqual(full.connectors, [{ from: 1, to: 2, label: 'yes <approved> é' }])
+    const next = apply([{ op: 'link', args: [1, 2] }, { op: 'link', args: [2, 1] }])
+    assert.equal(next.out.applied[0].already, true)
+    assert.equal(next.out.applied[1].turned, true)
+    assert.deepEqual(asThePluginWouldLoad(file).edges, [{ from: 2, to: 1, label: 'yes <approved> é' }])
+    const before = fs.readFileSync(file, 'utf8'), backup = fs.readFileSync(file + '.bak', 'utf8')
+    assert.equal(apply([label('no')], '--dry-run').status, 0)
+    for (const bad of [label('missing', 1, 3), label('self', 2, 2), label('bad', true, 2),
+      label(' '.repeat(65)), label(null), label(false), label(1), label({}), { op: 'setLinkLabel', args: [2, 1] }]) {
+      const failed = apply([label('no'), bad])
+      assert.equal(failed.status, 1)
+      assert.equal(failed.out.ok, false)
+      assert.notEqual(failed.out.error, 'internal error')
+    }
+    assert.equal(fs.readFileSync(file, 'utf8'), before)
+    assert.equal(fs.readFileSync(file + '.bak', 'utf8'), backup)
+    assert.equal(apply([label('💡'.repeat(32))]).status, 0)
+    assert.equal(apply([label(' \t\n ')]).status, 0)
+    assert.deepEqual(asThePluginWouldLoad(file).edges, [{ from: 2, to: 1 }])
+    assert.equal(run('inspect', file).out.version, 5)
+
+    const write = text => {
+      const raw = JSON.stringify({ version: 9, items: [{ id: 1 }, { id: 2 }], links: [{ from: 1, to: 2, label: text }] })
+      fs.writeFileSync(file, raw)
+      return raw
+    }
+    const malformed = write({ nested: ['hidden'] })
+    for (const failed of [run('validate', file), apply([label('no')])]) {
+      assert.equal(failed.status, 1)
+      assert.match(failed.out.error, /not a board this understands/)
+    }
+    assert.equal(fs.readFileSync(file, 'utf8'), malformed)
+    for (const tooLong of ['x'.repeat(65), ' '.repeat(65)]) {
+      const original = write(tooLong)
+      assert.match(run('validate', file).out.warnings[0], /connector label longer than 64/)
+      for (const failed of [apply([]), apply([], '--dry-run')]) {
+        assert.equal(failed.status, 1)
+        assert.match(failed.out.error, /connector label longer than 64/)
+      }
+      assert.equal(fs.readFileSync(file, 'utf8'), original)
+    }
+    assert.equal(apply([label('short')]).status, 0)
+    assert.deepEqual(run('validate', file).out.warnings, [])
+    assert.equal(apply([{ op: 'unlink', args: [2, 1] }]).status, 0)
+    assert.deepEqual(asThePluginWouldLoad(file).edges, [])
+  }
+
+  {
+    const library = path.join(dir, '.local/share/omarchyform')
+    const file = path.join(library, 'boards/dense.json')
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const dense = require('./hostile-fixtures').fixtures.find(f => f.name === 'max-links-labeled').text()
+    fs.writeFileSync(file, dense)
+    const apply = (text, ...flags) => pipe(JSON.stringify([{ op: 'setLinkLabel', args: [1, 2, text] }]), 'apply', file, '-', ...flags)
+    const tooBig = 'é' + 'x'.repeat(63)
+    for (const failed of [apply(tooBig), apply(tooBig, '--dry-run')]) {
+      assert.equal(failed.status, 1)
+      assert.match(failed.out.error, /more than 1,280,000 bytes/)
+    }
+    assert.equal(fs.readFileSync(file, 'utf8'), dense)
+    assert.equal(fs.existsSync(path.join(library, 'backups/v2/dense.json.bak')), false)
+    assert.equal(fs.existsSync(path.join(library, 'versions/v1/dense.json')), false)
+    const over = JSON.parse(dense)
+    over.links[0].label = tooBig
+    fs.writeFileSync(file, JSON.stringify(over))
+    assert.match(run('validate', file).out.warnings[0], /more than 1,280,000 bytes/)
+    const repaired = path.join(dir, 'repaired.json')
+    const written = apply('x'.repeat(64), '--out', repaired)
+    assert.equal(written.status, 0)
+    assert.equal(written.out.file, repaired)
+    assert.deepEqual(run('validate', repaired).out.warnings, [])
+    console.log('ok — command line: connector labels, format, limits, atomic refusal and recovery')
+  }
+
+  {
     // A dry run answers with what would happen and changes nothing.
     const file = path.join(dir, 'e.json')
     run('new', file, '--note', 'only')
@@ -327,7 +411,7 @@ try {
       const sample = {
         add: ['note', 0, 0], setText: [1, 'x'], setTint: [1, 'accent'], setKind: [1, 'rect'], setTexture: [1, 'grid'],
         move: [1, 10, 10], resize: [1, 100, 100], pin: [1, true], remove: [2], link: [1, 2],
-        unlink: [1, 2]
+        setLinkLabel: [1, 2, 'yes'], unlink: [1, 2]
       }[entry.op]
       assert.ok(sample, `${entry.op} is covered here`)
     }
@@ -336,6 +420,8 @@ try {
     assert.deepEqual(listed.out.textures, S.TEXTURES, 'and textures')
     assert.deepEqual([listed.out.maximumItems, listed.out.maximumConnectors], [S.MAX_ITEMS, S.MAX_LINKS],
       'and what a board holds')
+    assert.ok(listed.out.ops.some(entry => entry.op === 'setLinkLabel'))
+    assert.deepEqual([listed.out.maximumLinkLabelLength, listed.out.maximumLinkLabelBytes], [64, 1280000])
   }
 
   {
@@ -379,6 +465,7 @@ try {
     const small = JSON.stringify({ version: 5, nextId: 1, items: [], links: [] })
     fs.writeFileSync(heavy, small + ' '.repeat(S.MAX_BOARD_BYTES + 1 - small.length))
     assert.deepEqual(run('validate', heavy).out.warnings, ['it is larger than 32 MB; the board opens read-only until it is smaller'])
+    assert.equal(run('render', heavy, path.join(dir, 'heavy.png')).out.error, heavy + ' is larger than 32 MB')
     fs.truncateSync(heavy, S.MAX_BOARD_BYTES)
     assert.deepEqual(run('validate', heavy).out.warnings, [], 'exactly the limit is not')
   }
@@ -389,9 +476,12 @@ try {
     run('new', file, '--note', 'start')
     const before = fs.readFileSync(file, 'utf8')
     const notes = Array.from({ length: 33 }, () => ({ op: 'add', args: ['note', 0, 0, 220, 160, 'x'.repeat(S.MAX_NOTE_LENGTH)] }))
-    const grown = pipe(JSON.stringify(notes), 'apply', file, '-')
-    assert.equal(grown.status, 1)
-    assert.equal(grown.out.error, file + ' would be larger than 32 MB')
+    const raw = JSON.stringify(notes)
+    for (const flags of [[], ['--dry-run']]) {
+      const grown = pipe(raw, 'apply', file, '-', ...flags)
+      assert.equal(grown.status, 1)
+      assert.equal(grown.out.error, file + ' would be larger than 32 MB')
+    }
     assert.equal(fs.readFileSync(file, 'utf8'), before, 'and the board is untouched')
   }
 
@@ -584,7 +674,7 @@ try {
     const unversioned = current.replace(/  "version": \d+,\n/, '')
     assert.notEqual(unversioned, current)
     for (const front of [current, unversioned]) for (const gap of ['\n  ', ' ']) {
-      const newer = front.slice(0, -3) + ',\n  "history": {"v":1},' + gap + '"version": 9\n}\n'
+      const newer = front.slice(0, -3) + ',\n  "history": {"v":1},' + gap + '"version": ' + (S.FORMAT_VERSION + 1) + '\n}\n'
       fs.writeFileSync(file, newer)
       const refused = pipe(JSON.stringify([{ op: 'setText', args: [1, 'no'] }]), 'apply', file)
       assert.equal(refused.status, 1, refused.raw)
@@ -660,6 +750,19 @@ try {
     const dashes = run('new', path.join(dir, 'dashes.json'), '--note', '--- divider ---')
     assert.equal(dashes.status, 0, "a note's text may look like a flag")
     assert.equal(dashes.out.items, 1)
+    // A flag-like note value (`--note --force`) must never authorize overwriting an existing board.
+    const noForce = run('new', file, '--note', '--force')
+    assert.equal(noForce.status, 1, '--note --force must not bypass overwrite refusal')
+    assert.equal(fs.readFileSync(file, 'utf8'), before, 'existing board untouched')
+    const literalForce = run('new', path.join(dir, 'literal-force.json'), '--note', '--force')
+    assert.equal(literalForce.status, 0, '--note --force still works for a new board')
+    assert.equal(run('inspect', path.join(dir, 'literal-force.json')).out.contents[0].text, '--force')
+    // Render refuses a flag-like palette value rather than treating it as --force.
+    const existingPng = path.join(dir, 'keep.png')
+    fs.writeFileSync(existingPng, 'keep')
+    const badPalette = run('render', file, existingPng, '--colors', '--force')
+    assert.equal(badPalette.status, 1)
+    assert.equal(fs.readFileSync(existingPng, 'utf8'), 'keep')
     console.log('ok — command line: a flag with no value is refused, as JSON')
   }
 
@@ -776,6 +879,20 @@ try {
       assert.equal(refused.out.ok, false)
     }
     console.log('ok — command line: the skill is linked for the agents that are there, and unlinked again')
+  }
+  {
+    // Red-team #4: empty path/option values never silently fall back to overwriting input or defaults.
+    const emptyOutBoard = path.join(dir, 'empty-out.json')
+    assert.equal(run('new', emptyOutBoard, '--note', 'original').status, 0)
+    const before = fs.readFileSync(emptyOutBoard, 'utf8')
+    const emptyOut = pipe(JSON.stringify([{ op: 'add', args: ['note', 0, 0, 180, 140, 'oops'] }]), 'apply', emptyOutBoard, '--out', '')
+    assert.equal(emptyOut.status, 1, 'apply --out "" refuses instead of overwriting input')
+    assert.equal(emptyOut.out.ok, false)
+    assert.equal(fs.readFileSync(emptyOutBoard, 'utf8'), before, 'original board is untouched')
+    const emptyColor = run('render', emptyOutBoard, path.join(dir, 'empty-color.png'), '--colors', '')
+    assert.equal(emptyColor.status, 1, 'render --colors "" refuses instead of silently defaulting')
+    assert.equal(emptyColor.out.ok, false)
+    console.log('ok — command line: empty option values are refused rather than falling back')
   }
 } finally {
   fs.rmSync(dir, { recursive: true, force: true })

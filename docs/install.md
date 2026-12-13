@@ -77,8 +77,10 @@ they live outside the plugin directory, in `~/.local/share/omarchyform/`. A
 board written by a newer version than the one you are running opens read-only
 rather than losing what it does not understand, so downgrading is safe too.
 
-A board with standalone lines or arrows is written as format 8, which releases
-before 0.6.0 open read-only. A board with item textures (and no lines) is
+A board with nonempty connector labels is written as format 9, which releases
+before 0.7.0 open read-only; clearing the last label returns it to the earlier
+format the remaining drawing needs. A board with standalone lines or arrows is
+written as format 8, which releases before 0.6.0 open read-only. A board with item textures (and no lines) is
 format 7, which Omarchyform 0.4.6 and older open read-only; setting its item
 textures to Plain writes it as format 5 at the next save. Boards 0.4.7 to
 0.4.10 wrote with an edit history lose it at their next save (see
@@ -176,17 +178,15 @@ and is invoked as a separate process, not linked or redistributed here.
 
 | | |
 |---|---|
-| Omarchy | `omarchy-dev 4.0.0.r8160.gaf101a6-1`, Quattro shell |
-| Qt | 6.12.0 |
-| Quickshell | 0.3.2 (`0.3.2.r7.g2b4501a-11`) |
+| Omarchy | `omarchy-dev 4.6.0.r9018.g8329a59-1`, Quattro shell |
+| Qt | 6.12.1 (clipboard probe also verified on Qt 6.12.0) |
+| Quickshell | 0.3.2 (`0.3.2.r7.g2b4501a-18`) |
 | Compositor | Hyprland `0.57.2`, Wayland |
-| Displays attached | 1920×1080 at scale 1.6 and 3840×2160 at scale 1.6 |
-| Clipboard | `wl-clipboard` 1:2.3.0 |
+| Clipboard | `wl-clipboard` 1:2.3.0-1 |
 
-The 0.6.0 automated, security, hostile, Wayland clipboard streaming and live
-smoke suites (`test:omarchy`, `test:windowmode`, `test:paste`) passed on this
-configuration on 2026-11-22 (the first `test:omarchy` run stopped at keyboard
-stage 42 waiting for a synthesized key; the next completed). Earlier 0.4.x
+The 0.7.0 automated, security, hostile (44 boards), Wayland clipboard streaming
+and live smoke suites (`test:omarchy`, `test:windowmode`, `test:paste`,
+`test:hold`, `--link-history`) passed on this configuration on 2026-12-13. Earlier 0.4.x–0.6.0
 releases were tested on Qt 6.4.2, Qt 6.11.2 and Qt 6.12.0 against earlier
 Omarchy 4 builds; CI also checks the Node, Qt UI and hostile suites on Qt 6.4.
 Omarchy 4's plugin contract is still moving; these results do not establish

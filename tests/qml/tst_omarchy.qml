@@ -455,6 +455,31 @@ ShellRoot {
         test.check(plugin.activePane.items.count === 2, "a board built from the command line opens")
         test.check(plugin.activePane.items.get(0).itext === "built headlessly", "with what was written into it")
         test.check(!plugin.activePane.damaged, "and is not treated as damaged")
+        plugin.activePane.selectOnly(0)
+        plugin.activePane.openGroup("connections")
+        test.check(plugin.activePane.paletteMatches.length === 1 && plugin.activePane.paletteMatches[0].name.indexOf("yes") >= 0,
+                   "the command list shows the label written by the CLI")
+        test.key("Return")
+        test.stage = 281
+      } else if (test.stage === 281 && plugin.activePane.selectedLink && !keyProc.running) {
+        test.check(plugin.activePane.selectedLink.from === 1, "choosing a connector preserves its direction")
+        test.key("i")
+        test.stage = 282
+      } else if (test.stage === 282 && plugin.activePane.editingLink && !keyProc.running) {
+        var editor = test.findItem(plugin.activePane.activeBoard, "connector-label")
+        test.check(editor && editor.activeFocus && editor.text === "yes", "the label field has the keyboard and the previous label")
+        test.key("n")
+        test.stage = 283
+      } else if (test.stage === 283 && !keyProc.running && test.findItem(plugin.activePane.activeBoard, "connector-label").text === "n") {
+        test.key("o")
+        test.stage = 284
+      } else if (test.stage === 284 && !keyProc.running && test.findItem(plugin.activePane.activeBoard, "connector-label").text === "no") {
+        test.expectWrite()
+        test.key("Return")
+        test.stage = 285
+      } else if (test.stage === 285 && test.wrote && !plugin.activePane.editingLink) {
+        var labeled = test.boardData("from-cli.json")
+        test.check(labeled.version === 9 && labeled.links[0].label === "no", "Return saves the new label in format 9")
         // A board from outside the library, opened by the path a file manager
         // would hand over. This is the whole of what the file type buys.
         plugin.open('{"action":"open","path":"'
@@ -534,6 +559,7 @@ ShellRoot {
         test.key("Return")
         test.stage = 392
       } else if (test.stage === 392 && plugin.panes[1].currentBoard === "from-cli.json" && plugin.panes[1].boardLoaded) {
+        test.check(plugin.panes[1].links.get(0).llabel === "no", "the edited label reopens in the other pane")
         test.check(plugin.panes[0].currentBoard === "sent-to-me.json", "opening a board in one pane leaves the other alone")
         test.check(plugin.documents.length === 2, "two boards open")
         // A picture let go on the pane the keyboard is not in: it goes to that

@@ -162,7 +162,7 @@ function tests(S) {
     eq(S.nameIsValid("a\nb"), false)
     const raw = {entries:[null, {file:"../boards",path:"ok.json"}, {file:"safe",path:"../outside"},
       {file:"valid",path:"work/a.json"}]}
-    eq(S.readTrash(JSON.stringify(raw)), [{file:"valid",path:"work/a.json",dir:false,at:""}])
+    eq(S.trashEntriesOf(raw), [{file:"valid",path:"work/a.json",dir:false,at:""}])
   })
 
   test("pin state survives serialization and old items default to unpinned", () => {
@@ -233,7 +233,7 @@ function tests(S) {
       '{"items":[null]}', '{"links":[[]]}', '{"notes":"bad"}'])
       eq(S.readFile(raw), null, raw)
     // A version is a whole number from 1 up to the one this writes.
-    for (const version of [0, -1, 4.5, "5", true, null, [5]])
+    for (const version of [0, -1, 4.5, "5", true, null, [5], { toString: 1 }])
       eq(S.readFile(JSON.stringify({ version, items: [] })), null, "version " + JSON.stringify(version))
     // A board is written in the format every Omarchyform since 0.4 opens; one
     // with textures in the newest, which older ones open read-only (below).
@@ -357,6 +357,17 @@ function tests(S) {
     eq(S.jsonFits(`["\\"${noise}"]`), true, "past a quote escaped by a backslash")
     eq(S.jsonFits(`["\\\\",${zeros(N + 1)}]`), false, "but not past an escaped backslash")
     eq(S.jsonFits(`["${noise}`), true, "a string never closed is left to the parser to refuse")
+    // Both sides of a scan boundary, with even and odd runs of backslashes.
+    // Keep an outer array open so every element after the object still counts.
+    for (const width of [1022, 1023, 1024, 1025]) {
+      const quoted = "x".repeat(16 + width) + '"' + "\\".repeat(width) + '"' + noise + "\\".repeat(width)
+      const object = JSON.stringify({ key: "]}[{,", inner: { quoted }, end: "{}" })
+      eq(S.jsonFits("[" + object + ",[" + zeros(N - 2) + "]]"), true, "punctuation inside a string stays text")
+      eq(S.jsonFits("[" + object + ",[" + zeros(N - 1) + "]]"), false, "the array after the string still counts")
+    }
+    eq(S.jsonFits('{"a":"[{}]","b":[' + zeros(N + 1) + '],"c":"last"}'), false,
+       "an array between ordinary object fields cannot be skipped")
+    eq(S.jsonFits('{"a":"\\"' + noise + '\\'), true, "a trailing incomplete escape is the parser's to refuse")
     eq(S.jsonFits("[".repeat(1025) + zeros(N)), false, "nor anything nested deeper than the parser goes")
     eq(S.jsonFits("[".repeat(1025) + '"' + ",".repeat(N) + '"'), false,
        "however little it holds: the walk would otherwise keep every level")
@@ -417,6 +428,20 @@ function tests(S) {
   })
 
   // ------------------------------------------------------------------ filling
+  test("a timed fill yields for deferred layout and resumes without losing text", () => {
+    const text = "a".repeat(S.MAX_NOTE_LENGTH / 4)
+    const rows = [{ text }, { text }, { text: "last" }]
+    const made = S.itemModelRows(rows)
+    const sliced = new FakeModel(), all = new FakeModel()
+    const at = S.appendRows(sliced, made, 0, 1000000)
+    eq(at, 2)
+    eq(sliced.count, 2)
+    eq(S.appendRows(sliced, made, at, 1000000), rows.length)
+    S.fillItems(all, rows)
+    eq(all.count, rows.length)
+    eq(S.itemRows(sliced), S.itemRows(all))
+  })
+
   test("fillItems assigns ids to rows that lack them", () => {
     const m = new FakeModel()
     S.fillItems(m, [{ x: 0 }, { x: 1 }, { x: 2 }])
@@ -501,7 +526,28 @@ function tests(S) {
       { from: 1, to: 2 }    // and again
     ])
     eq(links.count, 1, "one connector survives")
-    eq(links.get(0), { lfrom: 1, lto: 2 }, "the first one wins")
+    eq(links.get(0), { lfrom: 1, lto: 2, llabel: "" }, "the first one wins")
+  })
+
+  test("fillLinks keeps distinct pairs even for sparse ids near MAX_ID", () => {
+    const top = S.MAX_ID
+    const items = new FakeModel([top, 1, top - 2, 2, top - 1].map(iid => item({ iid })))
+    const links = new FakeModel()
+    S.fillLinks(links, items, [
+      { from: top, to: top - 2, label: "  high\r\npair " },
+      { from: String(top - 2), to: top, label: "duplicate" },
+      { from: top - 2, to: top - 1, label: "  next  " },
+      { from: top - 1, to: top },
+      { from: 1, to: top - 1 },
+      { from: top, to: 2 }
+    ])
+    eq(JSON.parse(S.writeFile(items, links, top + 1)).links, [
+      { from: top, to: top - 2, label: "high pair" },
+      { from: top - 2, to: top - 1, label: "next" },
+      { from: top - 1, to: top },
+      { from: 1, to: top - 1 },
+      { from: top, to: 2 }
+    ], "first direction and label survive")
   })
 
   test("fillLinks keeps going past every kind of bad row", () => {
@@ -518,9 +564,9 @@ function tests(S) {
       { from: 2, to: 3 }    // keep — shares the other end
     ])
     eq(links.rows, [
-      { lfrom: 2, lto: 1 },
-      { lfrom: 1, lto: 3 },
-      { lfrom: 2, lto: 3 }
+      { lfrom: 2, lto: 1, llabel: "" },
+      { lfrom: 1, lto: 3, llabel: "" },
+      { lfrom: 2, lto: 3, llabel: "" }
     ], "three distinct connectors survive, in order")
   })
 
@@ -548,14 +594,18 @@ function tests(S) {
       { from: 8, to: 9 }    // both missing
     ])
     eq(links.count, 1, "only the intact connector survives")
-    eq(links.get(0), { lfrom: 1, lto: 2 }, "roles mapped")
+    eq(links.get(0), { lfrom: 1, lto: 2, llabel: "" }, "roles mapped")
   })
 
   test("fillLinks tolerates a board with no links", () => {
     const items = new FakeModel([item({ iid: 1 })])
     const links = new FakeModel([{ lfrom: 1, lto: 1 }])
+    items.get = () => { throw new Error("no item index needed without connectors") }
     S.fillLinks(links, items, undefined)
     eq(links.count, 0, "cleared when absent")
+    links.append({ lfrom: 1, lto: 1 })
+    S.fillLinks(links, items, [])
+    eq(links.count, 0, "cleared when empty")
   })
 
   test("fillLinks only joins ends that are item ids", () => {
@@ -572,7 +622,7 @@ function tests(S) {
       { from: "2", to: "3" },   // an id written as text is still that item
       { from: 1, to: 2 }
     ])
-    eq(links.rows, [{ lfrom: 2, lto: 3 }, { lfrom: 1, lto: 2 }], "only real ends survive, as numbers")
+    eq(links.rows, [{ lfrom: 2, lto: 3, llabel: "" }, { lfrom: 1, lto: 2, llabel: "" }], "only real ends survive, as numbers")
     eq(JSON.parse(S.writeFile(items, links, 4)).links, [{ from: 2, to: 3 }, { from: 1, to: 2 }],
        "and only those are saved")
   })
@@ -606,7 +656,7 @@ function tests(S) {
       item({ iid: 1, kind: "note", ix: 10, iy: 20, iw: 180, ih: 140, itint: "foreground", itext: "a" }),
       item({ iid: 2, kind: "diamond", ix: -5, iy: 7, iw: 160, ih: 110, itint: "accent", itext: "b" })
     ])
-    const links = new FakeModel([{ lfrom: 1, lto: 2 }])
+    const links = new FakeModel([{ lfrom: 1, lto: 2, llabel: "" }])
 
     const raw = S.writeFile(items, links, 3)
     const back = S.readFile(raw)
@@ -625,6 +675,48 @@ function tests(S) {
     const raw = S.writeFile(new FakeModel(), new FakeModel(), 1)
     eq(JSON.parse(raw).version, 5, "version")
     ok(raw.endsWith("\n"), "trailing newline")
+  })
+
+  test("a label stays with the first surviving pair and requires format 9 only while present", () => {
+    const items = new FakeModel([item({ iid: 1 }), item({ iid: 2 }), item({ iid: S.MAX_ID })])
+    const links = new FakeModel()
+    const raw = JSON.stringify({ version: 9, items: S.itemRows(items), links: [
+      { from: 1, to: 2, label: "  yes\r\n<ok>\t🚀\u2028or\u2029no  ", extra: { unknown: [1, 2] } },
+      { from: 2, to: 1, label: "duplicate" },
+      { from: 2, to: S.MAX_ID, label: "  \t " }
+    ] })
+    S.fillLinks(links, items, S.admitBoard(raw).data.links)
+    const expected = [{ from: 1, to: 2, label: "yes <ok> 🚀 or no" }, { from: 2, to: S.MAX_ID }]
+    eq(S.linkRows(links), expected)
+    const file = S.writeFile(items, links, 3)
+    eq(JSON.parse(file).version, 9)
+    eq(S.readFile(file).links, expected)
+    eq(S.importBoard(raw).links[0], expected[0], "only the flat link schema survives import")
+    eq(S.importBoard(raw).links[2], expected[1], "the empty label is omitted")
+    eq(S.readFile(S.withSharedImages(file, {})).links, expected)
+    links.setProperty(0, "llabel", "")
+    for (const [changes, version] of [[{}, 5], [{ itexture: "grid" }, 7], [{ kind: "line" }, 8]]) {
+      Object.assign(items.get(0), changes)
+      eq(JSON.parse(S.writeFile(items, links, 3)).version, version)
+    }
+    for (let v = 1; v <= 8; v++) {
+      const old = JSON.stringify({ version: v, items: [], links: [{ from: 1, to: 2, label: "unknown" }] })
+      eq(S.readFile(old).links[0].label, undefined, "a stray field on version " + v + " is not a label")
+      eq(S.importBoard(old).links[0].label, undefined)
+    }
+  })
+
+  test("connector label limits apply before trimming, deduplication and dropping dangling links", () => {
+    eq([S.MAX_LINK_LABEL_LENGTH, S.MAX_LINK_LABEL_BYTES], [64, 1280000])
+    for (const text of ["", "abc", "é", "日本語", "💡", "😀a\uD800"]) eq(S.utf8Bytes(text), Buffer.byteLength(text))
+    const raw = label => JSON.stringify({ version: 9, items: [], links: [{ from: 1, to: 2, label }] })
+    for (const bad of [false, null, 2, { toString: 1 }, [["x"]]]) eq(S.readFile(raw(bad)), null)
+    eq(S.admitBoard(raw("💡".repeat(32))).refused, "")
+    eq(S.admitBoard(raw("💡".repeat(32) + " ")).refused, S.TOO_LONG_LINK_LABEL)
+    const links = Array.from({ length: S.MAX_LINKS }, () => ({ from: 1, to: 2, label: "x".repeat(64) }))
+    eq(S.boardLimit({ links }), "")
+    links[links.length - 1].label = "é" + " ".repeat(63)
+    eq(S.boardLimit({ links }), S.TOO_MANY_LABEL_BYTES)
   })
 
   test("itemRows and linkRows read every row", () => {
@@ -782,26 +874,26 @@ function tests(S) {
   })
 
   // -------------------------------------------------------------------- trash
-  test("readTrash keeps only entries it can act on", () => {
-    const raw = JSON.stringify({ version: 1, entries: [
+  test("trashEntriesOf keeps only entries it can act on", () => {
+    const raw = { version: 1, entries: [
       { file: "a", path: "board.json", dir: false, at: "2026" },
       { file: "b", path: "work", dir: true, at: "2026" },
       { file: "", path: "x" },            // nowhere to restore from
       { path: "y" },                      // no file at all
       { file: "c" },                      // nowhere to restore to
       null, "nonsense"
-    ]})
-    const e = S.readTrash(raw)
+    ]}
+    const e = S.trashEntriesOf(raw)
     eq(e.map(x => x.file), ["a", "b"], "only the usable ones")
     eq(e[1].dir, true, "a folder is marked as one")
-    eq(S.readTrash("{ broken"), [], "malformed")
-    eq(S.readTrash("{}"), [], "no entries")
-    eq(S.readTrash('{"entries":"no"}'), [], "entries that are not a list")
+    eq(S.trashEntriesOf(null), [], "missing")
+    eq(S.trashEntriesOf({}), [], "no entries")
+    eq(S.trashEntriesOf({ entries: "no" }), [], "entries that are not a list")
   })
 
   test("a trashed board round-trips through the index", () => {
     const entries = [{ file: "f1", path: "work/a.json", dir: false, at: "20260924-1200" }]
-    eq(S.readTrash(S.writeTrash(entries)), entries, "what goes in comes back")
+    eq(S.trashEntriesOf(S.parseJson(S.writeTrash(entries))), entries, "what goes in comes back")
   })
 
   test("trashFile flattens the path and never collides", () => {
@@ -862,52 +954,6 @@ function tests(S) {
   })
 
   // -------------------------------------------------------------------- theme
-  test("a border spec from the shell becomes widths a panel can draw", () => {
-    const flat = { color: "#ffffff", widths: { top: 2, right: 2, bottom: 2, left: 2 },
-                   gradient: { colors: [], angle: 0, enabled: false } }
-    eq(JSON.stringify(S.borderWidths(flat)), '{"top":2,"right":2,"bottom":2,"left":2}', "four sides")
-    eq(S.flatBorder(flat), true, "one colour, one width: the Rectangle's own border")
-    eq(S.flatBorder(Object.assign({}, flat, { gradient: { colors: ["#f00", "#00f"], angle: 45, enabled: true } })),
-       false, "a gradient needs the ring")
-    eq(S.flatBorder(Object.assign({}, flat, { widths: { top: 0, right: 2, bottom: 2, left: 2 } })),
-       false, "so do sides of different widths")
-    // What a theme can hand over by mistake is no border, not a panel that will
-    // not draw.
-    eq(JSON.stringify(S.borderWidths(undefined)), '{"top":0,"right":0,"bottom":0,"left":0}', "no spec")
-    eq(S.borderWidths({ widths: { top: "3", right: -1, bottom: NaN, left: null } }).top, 3, "numeric strings")
-    eq(S.borderWidths({ widths: { top: "3", right: -1, bottom: NaN, left: null } }).right, 0, "negative")
-    eq(S.flatBorder(null), true, "no spec is a flat border of nothing")
-  })
-
-  test("a border gradient shades a panel the way the shell shades the menu", () => {
-    // The shell's own endpoints: along the angle, reaching the corners' shadow.
-    const across = S.gradientEndpoints(200, 100, 0)
-    eq(JSON.stringify(across), '{"x1":0,"y1":50,"x2":200,"y2":50}', "0deg runs left to right")
-    const down = S.gradientEndpoints(200, 100, 90)
-    ok(Math.abs(down.x1 - 100) < 1e-9 && Math.abs(down.y1) < 1e-9 && Math.abs(down.y2 - 100) < 1e-9,
-       "90deg runs top to bottom")
-    const diagonal = S.gradientEndpoints(100, 100, 45)
-    ok(Math.abs(diagonal.x1) < 1e-9 && Math.abs(diagonal.y2 - 100) < 1e-9, "45deg corner to corner")
-    // Two colours over ten fixed stops: both ends, and the last held after.
-    eq(S.stopPosition(["a", "b"], 0), 0, "first stop at the start")
-    eq(S.stopPosition(["a", "b"], 1), 1, "second at the end")
-    eq(S.stopColor(["a", "b"], 7), "b", "the rest hold the last colour")
-    eq(S.stopPosition(["a", "b", "c"], 1), 0.5, "three spread evenly")
-    eq(S.stopColor([], 0), "transparent", "no colours at all")
-  })
-
-  test("a border ring is the panel with its inside cut out", () => {
-    const sides = { top: 2, right: 2, bottom: 2, left: 2 }
-    eq(S.ringPath(100, 50, 0, sides),
-       "M 0 0 H 100 V 50 H 0 Z M 2 2 H 98 V 48 H 2 Z", "square corners, the default")
-    const round = S.ringPath(100, 50, 8, sides)
-    ok(/^M 8 0 H 92 A 8 8/.test(round), "rounded outside at the theme's radius")
-    ok(/M 8 2 H 92 A 6 6/.test(round), "and inside, less the border's width")
-    // A radius larger than the panel is clamped rather than drawn inside out.
-    ok(/A 5 5/.test(S.ringPath(10, 10, 40, sides)), "radius held to half the side")
-    eq(S.ringPath(3, 3, 0, sides), "M 0 0 H 3 V 3 H 0 Z ", "a panel narrower than its border is all border")
-  })
-
   test("parseThemeMode reads the mode a theme declares", () => {
     eq(S.parseThemeMode('mode = "light"\naccent = "#205EA6"'), "light", "light")
     eq(S.parseThemeMode('mode = "dark"'), "dark", "dark")
@@ -966,15 +1012,19 @@ function tests(S) {
     // Nothing typed is the whole table, minus the ways into the list itself
     // and with each family of variants standing behind its one entry.
     const all = S.matchCommands("")
-    eq(all.length, S.COMMANDS.filter(c => c.listed !== false && !c.group).length)
+    eq(all.length, S.COMMANDS.filter(c => c.listed !== false && !c.group && c.needs !== "link").length)
     ok(all.every(c => c.listed !== false), "the ways in do not list themselves")
 
     // Asked for a selection, it is the commands that act on one — which is
     // what a menu of actions for the selection offers, from the same table.
     const mine = S.matchCommands("", "selection")
     ok(mine.length > 0 && mine.length < all.length)
-    ok(mine.every(c => ["target", "item", "group", "texture"].indexOf(c.needs) >= 0),
+    ok(mine.every(c => ["target", "item", "group", "texture", "connections"].indexOf(c.needs) >= 0),
        "only the ones that need something selected")
+    ok(mine.some(c => c.name === "Connections…"), "the item offers its incident connectors")
+    eq(S.matchCommands("", "link").map(c => c.run), ["beginLinkEdit", "reverseLink", "removeLink"])
+    eq(S.matchCommands("del", "all", "", undefined, true)[0].run, "removeLink",
+       "the same key acts on a connector in place of an item")
     ok(mine.some(c => c.name === "Align and spread"), "including the arrangement chord, as its family")
     ok(mine.some(c => c.name === "Change colour"), "and the plain ones that act on what is selected")
     ok(mine.some(c => c.name === "Bring forward or send back…"), "and the ones a background counts for")
@@ -1013,10 +1063,10 @@ function tests(S) {
       ok(S.groupTitle(group) !== "", group + " has a title")
       ok(names("", "all", group).length >= 2, group + " has members")
     }
-    // One family's members are not in the table: the versions a board has,
-    // listed when the family is opened (versionChoices).
+    // The versions of a board and the connectors of an item are listed
+    // when the family opens, instead of being rows in the table.
     for (const c of S.COMMANDS.filter(c => c.opens && !c.dynamic)) ok(groups.has(c.opens), c.name + " opens a family")
-    eq(S.COMMANDS.filter(c => c.dynamic).map(c => c.opens).join(","), "versions")
+    eq(S.COMMANDS.filter(c => c.dynamic).map(c => c.opens).sort().join(","), "connections,versions")
     ok(S.groupTitle("versions") === "Earlier versions", "and has a title all the same")
     eq(names("", "all", "versions").length, 0, "nothing in the table stands in for a version")
     // A family's members all need the same thing, so opening the family from
@@ -1085,7 +1135,7 @@ function tests(S) {
 
     // Nothing typed is still the table in table order, families folded.
     eq(S.matchCommands("").map(c => c.name).join(","),
-       S.COMMANDS.filter(c => c.listed !== false && !c.group).map(c => c.name).join(","),
+       S.COMMANDS.filter(c => c.listed !== false && !c.group && c.needs !== "link").map(c => c.name).join(","),
        "an empty query is the table, families folded")
 
     // Scope is still the first question asked: an alias cannot smuggle a
@@ -1179,7 +1229,8 @@ function tests(S) {
       opened: true, helpVisible: false, browserVisible: false, finding: false,
       saveError: "", trashIndexError: "", diskChanged: false, damaged: false,
       failureText: "", paletteVisible: false, arranging: false, showPinned: false,
-      editing: false, linking: false, gluing: false, statusText: "", switching: false
+      editing: false, linking: false, gluing: false, statusText: "", switching: false,
+      editingLink: false, selectedLink: null
     }
     const on = over => S.statusTier(Object.assign({}, quiet, over))
 
@@ -1189,6 +1240,7 @@ function tests(S) {
     // What each tier is switched on by, and that each one is reachable: a tier
     // nothing can produce is a branch in the view that never draws.
     const turnsOn = [
+      ["linkEdit", { editingLink: true }],
       ["saveError", { saveError: "could not write" }],
       ["trashIndexError", { trashIndexError: "bad index" }],
       ["conflict", { diskChanged: true }],
@@ -1201,7 +1253,8 @@ function tests(S) {
       ["linking", { linking: true }],
       ["gluing", { gluing: true }],
       ["flash", { statusText: "Copied" }],
-      ["switching", { switching: true }]
+      ["switching", { switching: true }],
+      ["link", { selectedLink: { from: 1, to: 2 } }]
     ]
     for (const [tier, state] of turnsOn) eq(on(state), tier, tier + " on its own")
     eq(turnsOn.length + 2, S.STATUS_TIERS.length, "every tier is named and reachable")
@@ -1292,18 +1345,23 @@ function tests(S) {
       ok(S.linkHint(outcome, "#00ffff").indexOf("esc") > 0, outcome + " can still be got out of")
   })
 
-  test("every command names a function and a key, once", () => {
+  test("every command names a function and its key is unique in each scope", () => {
     const names = {}
     const keys = {}
     for (const command of S.COMMANDS) {
       ok(typeof command.name === "string" && command.name !== "", "a name")
       ok(typeof command.run === "string" && command.run !== "", command.name + " runs something")
-      ok(["", "edit", "target", "item", "group", "texture", "conflict"].indexOf(command.needs) >= 0,
+      ok(["", "edit", "target", "item", "group", "texture", "conflict", "connections", "link"].indexOf(command.needs) >= 0,
          command.name + " needs something known")
       eq(names[command.name], undefined, "one entry called " + command.name)
-      if (command.key !== "") eq(keys[command.key], undefined, "one command on " + command.key)
+      const scopes = command.needs === "link" ? ["link"]
+        : S.SELECTION_NEEDS.indexOf(command.needs) >= 0 ? ["item"] : ["item", "link"]
+      if (command.key !== "") for (const scope of scopes) {
+        const key = scope + "." + command.key
+        eq(keys[key], undefined, "one command on " + key)
+        keys[key] = true
+      }
       names[command.name] = true
-      keys[command.key] = true
       eq(S.commandByName(command.name), command, "and it can be found by name")
     }
     eq(S.commandByName("no such thing"), null)
@@ -1556,7 +1614,7 @@ function tests(S) {
   })
 
   test("boards from every version this has ever written still load", () => {
-    for (const v of [1, 2, 3, 4, 5, 6])
+    for (let v = 1; v <= S.FORMAT_VERSION; v++)
       ok(S.readFile(JSON.stringify({ version: v, items: [] })) !== null, "version " + v)
     eq(S.readFile(JSON.stringify({ version: S.FORMAT_VERSION + 1, items: [] })), null, "and one from the future does not")
   })
@@ -1637,8 +1695,9 @@ function tests(S) {
     ok(unversioned !== board)
     for (const gap of ["\n  ", " "]) {
       const where = gap === " " ? "on the history's line" : "on a line of its own"
-      eq(S.readFile(withHistory(history, "," + gap + '"version": 9')), null, "a later version 9 " + where)
-      eq(S.readFile(withHistory(history, "," + gap + '"version": 9', unversioned)), null, "the only version, 8, " + where)
+      const future = "," + gap + '"version": ' + (S.FORMAT_VERSION + 1)
+      eq(S.readFile(withHistory(history, future)), null, "a newer version " + where)
+      eq(S.readFile(withHistory(history, future, unversioned)), null, "the only version " + where)
       eq(S.readFile(withHistory(history, "," + gap + '"version": 5')).items.length, 1)
       const after = S.readFile(withHistory(history,
         "," + gap + '"items": [{"id": 9, "kind": "note", "text": "after"}], "nextId": 12, "links": []'))
@@ -2134,13 +2193,9 @@ function tests(S) {
   })
 
   test("the board's hints are an icon and a key each, with words for a screen reader", () => {
-    const line = S.iconHintLine(S.BOARD_HINTS, "#ff0000")
-    for (const [key, label] of S.BOARD_HINTS) {
+    for (const [, label] of S.BOARD_HINTS) {
       eq(typeof S.HINT_GLYPHS[label], "string", label + " has an icon")
       eq(S.HINT_GLYPHS[label].length, 2, label + " is one glyph from the Nerd Font's private area")
-      ok(line.includes('<font size="+1">' + S.HINT_GLYPHS[label] + "</font>\u00a0" + '<font color="#ff0000">' + S.escapeMarkup(key) + "</font>"),
-         label + " is drawn, its icon a step over the text")
-      ok(!line.includes(label), label + " is not spelled out on screen")
     }
     eq(new Set(Object.values(S.HINT_GLYPHS)).size, Object.keys(S.HINT_GLYPHS).length, "no two icons alike")
     for (const lineInHand of [false, true])
@@ -2263,7 +2318,7 @@ function tests(S) {
       }
       const links = new FakeModel()
       for (let i = 0; i < n - 1; i++)
-        if (rnd() < 0.5) links.append({ lfrom: i + 1, lto: i + 2 })
+        if (rnd() < 0.5) links.append({ lfrom: i + 1, lto: i + 2, llabel: i % 2 ? "yes" : "" })
 
       const back = S.readFile(S.writeFile(items, links, n + 1))
       const items2 = new FakeModel()
@@ -2327,6 +2382,13 @@ function tests(S) {
       "the far centre is in view, but not the room its head takes")
     eq(S.connectorsInView(byId, rows, [4, 99], 0, 0, 10, 10, 9, 2, -1).inside, true,
       "a connector whose end is gone draws nothing anywhere")
+    // Pre-resolved row pairs and precomputed centres/extents match byId lookup identically.
+    const pre = rows.map(r => Object.assign({}, r, { hw: r.iw * 0.5, hh: r.ih * 0.5, cx: r.ix + r.iw * 0.5, cy: r.iy + r.ih * 0.5 }))
+    const pairs = ends.map(id => byId[id] === undefined ? -1 : byId[id])
+    const labels = ["yes", "", "", "", ""]
+    eq(S.connectorsInView({}, pre, ends, 0, 0, 400, 300, 9, 2, 6, labels, 12, pairs),
+       S.connectorsInView(byId, rows, ends, 0, 0, 400, 300, 9, 2, 6, labels, 12),
+       "pre-resolved pairs and centres match byId lookup")
   })
 
   test("the walk goes on past what it leaves out, and holds a drawing to every side of the view", () => {
@@ -2424,6 +2486,73 @@ function tests(S) {
     eq(S.versionChoices(rows, "last week", now).length, 0)
     eq(S.versionChoices(null, "", now).length, 0)
     eq(S.versionChoices(undefined, undefined, now).length, 0)
+  })
+
+  test("sharedImages bounds embedded image count and image maps resist prototype collisions", () => {
+    const many = {}
+    for (let i = 0; i < S.MAX_BUNDLE_IMAGES + 5; i++) many["img" + i + ".png"] = "QUJD"
+    eq(Object.keys(S.sharedImages({ images: many })).length, S.MAX_BUNDLE_IMAGES, "capped at MAX_BUNDLE_IMAGES")
+    const protoNames = ["toString", "constructor", "hasOwnProperty", "valueOf"]
+    eq(S.pictureNames(protoNames.map(src => ({ kind: "image", src }))), protoNames)
+    eq(S.imageNames(new FakeModel(protoNames.map((isrc, i) => item({ iid: i + 1, kind: "image", isrc })))), protoNames)
+    const answers = S.pictureAnswers(protoNames.map(n => n + "\tok\t1|2|3").join("\n"))
+    for (const n of protoNames) eq(answers[n].refused, "", n + " parsed without prototype collision")
+  })
+
+  test("jsonFits matches an independent char-by-char counter across escape chunks and boundaries", () => {
+    function referenceFits(text, maxOpen) {
+      let seen = 0, at = -1
+      while (seen < maxOpen && (at = text.indexOf(",", at + 1)) >= 0) seen++
+      at = -1
+      while (seen < maxOpen && (at = text.indexOf("[", at + 1)) >= 0) seen++
+      if (seen < maxOpen) return true
+      const stack = []
+      let held = 0, inStr = false, esc = false
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i]
+        if (inStr) {
+          if (esc) { esc = false; continue }
+          if (ch === '\\') { esc = true; continue }
+          if (ch === '"') inStr = false
+          continue
+        }
+        if (ch === '"') { inStr = true; continue }
+        if (ch === '[') { if (stack.length >= 1024) return false; stack.push(1); held++ }
+        else if (ch === '{') { if (stack.length >= 1024) return false; stack.push(0) }
+        else if (ch === ',') { if (stack.length > 0 && stack[stack.length - 1] > 0) { stack[stack.length - 1]++; held++ } }
+        else if (ch === ']' || ch === '}') { if (stack.length > 0) held -= stack.pop() }
+        if (held > maxOpen) return false
+      }
+      return true
+    }
+    // Pad past MAX_JSON_OPEN commas inside a string so every case enters the full walker.
+    const pad = '"p":"' + ','.repeat(S.MAX_JSON_OPEN) + '",'
+    const cases = [
+      '{' + pad + '"a":"' + 'x'.repeat(1023) + '\\"[","b":[' + '0,'.repeat(S.MAX_JSON_OPEN - 1) + '0]}',
+      '{' + pad + '"a":"' + 'x'.repeat(1024) + '\\\\","b":[' + '0,'.repeat(S.MAX_JSON_OPEN) + '0]}',
+      '{' + pad + '"a":"' + 'x'.repeat(1025) + '\\"\\\\\\"[,,,]","b":[1,2,3]}',
+      '{' + pad + '"a":' + '['.repeat(1022) + '0' + ']'.repeat(1022) + '}',
+      '{' + pad + '"a":' + '['.repeat(1023) + '0' + ']'.repeat(1023) + '}',
+      '{' + pad + '"a":' + '['.repeat(1024) + '0' + ']'.repeat(1024) + '}',
+      '{' + pad + '"a":"' + 'x'.repeat(2047) + '\\\\\\"","b":[' + '0,'.repeat(S.MAX_JSON_OPEN) + '0]}',
+      '{' + pad + '"items":[' + '{"t":"a\\\\\\"b[0,1,2]"},'.repeat(500) + '{"t":"end"}]}'
+    ]
+    for (const sample of cases) eq(S.jsonFits(sample), referenceFits(sample, S.MAX_JSON_OPEN))
+  })
+
+  test("utf8Bytes matches Buffer.byteLength across ASCII, BMP, astral pairs, lone surrogates and stopAfter", () => {
+    const samples = [
+      "", "plain ascii 123", "ümlaut äöüß", "日本語テスト", "👨‍👩‍👧‍👦🚀✨",
+      "mix\uD800lone\uDFFFend", "a".repeat(64), "€".repeat(30), "😀".repeat(20)
+    ]
+    for (const s of samples) {
+      const exact = Buffer.byteLength(s, "utf8")
+      eq(S.utf8Bytes(s), exact, "exact bytes: " + JSON.stringify(s.slice(0, 12)))
+      if (exact > 5) {
+        ok(S.utf8Bytes(s, 5) > 5, "stopAfter trips when over budget")
+        eq(S.utf8Bytes(s, exact), exact, "stopAfter at exact length returns exact")
+      }
+    }
   })
 
   return t

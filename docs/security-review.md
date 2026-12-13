@@ -177,12 +177,84 @@ new reads it.
 | `x`, `y` | within `MAX_COORD`, 1,000,000, of the middle; a file's are brought within it on load, and moves, copies, new items and the CLI stop at it (`clampCoord`, `boundedMove`) | position, culling, bounds, fit, arranging, export | Nothing: a 32-bit float holds a position to a sixteenth of a unit there, and bounds, fit and export stay finite. Fit holds zoom between 0.2 and 1, export holds a picture to 4,096 px a side, and culling hides what is off screen. |
 | `w`, `h` | from 60 to `MAX_SIZE`, 100,000; a file's are brought within it on load, and resizing and the CLI stop at it (`clampSize`) | layout, the outline, texture strokes, export | A texture's spacing grows with its item, so it has about 1,000 strokes at most at any size (950 is the most a search of sizes and shapes found), and every outline and texture is finite at the largest size. On the renderer the shell draws with, an item at the largest size draws in a frame (below). Unbounded, an ellipse with a side of about 1e150 or more drew `Infinity` into a ruled, grid or hatch texture path. |
 | `text` | at most 1 MiB | plain-text layout, find | In proportion to its length (the long-note row above). |
+| `link.label` | optional string in format 9, 64 UTF-16 units per row and 1,280,000 UTF-8 bytes in all | field, list, canvas, PNG, snapshots, clipboard, CLI | [Connector cost trace](#connector-labels--2026-12-13) |
 | `kind`, `tint`, `texture`, `pinned` | one of their known values, else the default | drawing | Nothing. |
 | `src` | a plain image name in this library | picture checks, decoding | The picture rows above. |
-| `version` | 1 to 8; newer opens read-only | which fields are read | Nothing. |
+| `version` | 1 to 9, newer opens read-only | which fields are read | Nothing. |
 
 The counts, 5,000 items and 20,000 connectors, and the file's bytes are the
 board size row above.
+
+### Connector labels — 2026-12-13
+
+- **Admission.** `boardOf` ignores the unknown label field through format 8.
+  Format 9 rejects nonstrings. `boardLimit` checks each raw label and the
+  aggregate before folding whitespace, dropping dangling links or merging
+  repeated pairs. All counts use the input rows, including padding. ASCII
+  needs one byte per unit. `utf8Bytes` counts pairs and unpaired surrogates
+  explicitly for other text. The 32 MiB serialized limit also covers escaping.
+  Import keeps only the flat schema. CLI validation reports overages, and the
+  CLI checks the result of a repair transaction even on a dry run.
+- **Input and output.** A `LineField` limits typing and input-method commits.
+  Paste goes through the 1 MiB helper limit and refuses the whole insertion
+  if it would exceed the field limit. Closing the editor invalidates its
+  pending paste, even if a new link immediately reuses the same endpoints.
+  The pane, file and document generation are checked on return. Copy sends
+  the label through stdin. The command list uses literal plain text and
+  canvas drawing uses `fillText`. No label becomes a URL, markup or executable
+  command. The probe in `tests/qt/clipboard_watch.cpp` also opens this field.
+- **Selection and drawing.** The list indexes up to 5,000 items once and walks
+  at most 20,000 links. It keeps up to 4,999 incident rows, each with a
+  40-unit peer preview or kind and ID plus a bounded label. Filtering reuses
+  these rows. A click scans the cached geometry and visible captions. Mouse
+  movement does no hit search. Caption layout uses a spatial grid and
+  measures at most one candidate per midpoint cell. A covered midpoint
+  reserves its cell without shaping text. The width table has no prototype
+  and lasts for one layout at one font size, with at most 20,000 distinct
+  strings already subject to both label limits. Each accepted rectangle
+  occupies a bounded number of neighboring cells because the label length is
+  bounded. Offscreen text is skipped in the live view. PNG layout includes
+  both ends in the crop and still caps the output at 4,096 pixels per side.
+- **Loading.** The undirected duplicate check encodes pairs of model row
+  numbers in a plain object. Only encountered pairs get entries. The
+  largest key on a board of 5,000 items is below 25 million regardless of
+  item IDs. Empty and offscreen long previews can skip text layout, with
+  the same 4,000-unit cap on return and in PNG export.
+- **Large JSON.** The guard still counts every open array and element.
+  Inside an object it can skip up to 16 complete strings and intervening
+  scalar text per match. A container boundary or escape stops that match.
+  Escaped strings advance in chunks of at most 1,024 units without splitting
+  escape pairs. The parser still sees the entire file once. The store and
+  real Qt legacy tests include an overflowing array after escaped text.
+- **File notifications.** The normalized baseline doubles as the local
+  comparison only until an item, link, row order, next ID or baseline
+  changes. No second board-sized cache is kept. The session checks again
+  after the locked read and always takes fresh bytes for a conflict choice.
+  The Qt session test mutates each model, including changing a label without
+  changing the number of rows. The controller tests exercise an edit during
+  the read and a board switch before the first delayed slice.
+- **Edits.** Duplication checks copied endpoints, link count and label bytes
+  before changing the board. The undo depth uses the larger of the item and
+  connector counts, with a minimum depth setting of 10 and a maximum of 100.
+  A second check across undo and redo together drops old snapshots above
+  200,000 connector rows or 8 MiB of UTF-8 label text. These are payload
+  bounds. Qt objects, strings, the current board and transient work use
+  additional memory.
+
+`node tests/omarchy.js --live --link-history` used an isolated Quickshell
+process without mounting a window on Qt 6.12.1. On `max-links-labeled`, 12
+edits followed by three undos and three redos kept at most six snapshots,
+120,000 rows and 7,680,000 label bytes. The first edit took 130 ms, the next
+11 took 34–43 ms, and undo/redo took 117–184 ms per operation. The highest
+child peak RSS reported by Linux `getrusage(RUSAGE_CHILDREN)` for that run
+was 318,992 KiB, including the runtime. The harness checks the saved state
+and stack sizes. Wall time and process memory vary by machine.
+
+`tests/hostile-fixtures.js` covers the exact limits, a byte or unit too many,
+malformed and nested values, combining marks, emoji, bidi, markup, escaping
+and neighbors near the maximum item ID. The real Qt test builds and filters
+all 4,999 rows. See the [timings](performance.md#editable-connectors--2026-12-13)
+and the controller, exchange, versions, clipboard, paste and CLI regressions.
 
 ## Before submitting to the marketplace
 
@@ -349,23 +421,38 @@ These are review obligations, not claims covered by a green test:
   can also enter shell history and process metadata. For sensitive text use
   `new FILE` followed by `apply FILE -` with operations fed from a protected
   file or a pipe. Do not put secrets in the shell command that builds the pipe.
-  `inspect --full` and exports intentionally emit board contents. Explicit CLI
+  `inspect` (with or without `--full`) and exports intentionally emit board
+  contents. Explicit CLI
   filenames and file-manager/desktop-opener paths can appear in the caller's
   arguments; image helper paths also remain arguments. Internal board saves,
   reads, renames, trash/restore, publication, exports and permission repair
   send names over stdin rather than native arguments.
-- Local board/CLI reads are not uniformly byte-bounded. A board's size is
-  checked before it is read, but by a separate step: a file that grows between
-  that check and the read is read whole, up to what the shell can hold. The
-  same holds for import size checks and bundle budgets. The CLI reads a board
-  of any size (it runs in node, not the shell) and only refuses to write one
-  past 32 MiB. Pixel checks cover PNG, GIF, BMP, JPEG and WebP headers, a
+- Local board and CLI reads are bounded by path and size, with two remaining
+  asynchronous boundaries to note. Watcher reloads and stale-save checks now
+  read through the helper's single-descriptor bounded `peek` (`O_NONBLOCK |
+  O_NOFOLLOW`, 32 MiB cap), failing closed on helper errors while retaining the
+  previous expected revision until reconciliation succeeds and blocking saves
+  across queued reconciliations; `bundleimages` bounds bytes actually read into
+  private staging; editable exports enforce the same 128-picture and 32 MiB
+  ceilings as imports before replacing any destination; `omarchyform render`
+  reads its input through a single non-blocking descriptor capped at 32 MiB
+  before parsing and applies a 120-second deadline across both picture checks
+  and rendering; and `BoardImage` clears its internal scene when export ends.
+  Other CLI verbs (`inspect`, `validate`, `apply`) still read arbitrary-sized
+  local boards in Node so oversized boards can be diagnosed and repaired, and
+  still refuse to write past 32 MiB. Initial board opening still checks the
+  path and size via `check` before `FileView` reads the private library file.
+  Pixel checks cover PNG, GIF, BMP, JPEG and WebP headers, a
   header that does not say the picture's size is refused where it lands as
   in the aggregate check, and a PNG carrying compressed text (zTXt,
   compressed iTXt) is refused. Foreign
-  imports also have an aggregate pixel budget, described below. This is not
+  imports also bound distinct embedded image count (`MAX_BUNDLE_IMAGES = 128`),
+  only unbundle live referenced images, retain and clean up landed images across
+  budget, staging, and publish failures (best-effort via `discardimages`,
+  batched up to 128 names per helper call), and enforce the aggregate
+  pixel/byte budget. This is not
   a process-wide memory cap: existing local boards, subsequent duplication or
-  image pastes, split panes and export scenes need separate aggregate resource
+  image pastes and split panes still need separate aggregate resource
   controls. Pixel counts do not include metadata, GPU textures, mipmaps or
   decoder overhead. Do not claim complete denial-of-service coverage.
 - Offscreen runs get only Qt's software renderer. What the GPU renderer makes
@@ -923,11 +1010,14 @@ older versions refuse to edit them instead of dropping their geometry.
 starts and waits for. It is a new consumer of every board field the export
 already reads, in a new place, so each axis is traced for it.
 
-- **Bytes.** The board is read through the helper's bounded `read`, as every
-  other verb reads one, and what the scene is handed is the board written
-  again by `writeFile`, which cannot be larger than the board it came from.
-  The job beside it holds the palette, the cropped places (at most
-  `MAX_ITEMS` integers) and one verdict per picture name.
+- **Bytes.** The board is read through a single non-blocking descriptor capped
+  at `MAX_BOARD_BYTES` (`readTextBounded`) before parsing, refusing non-regular
+  files and oversized inputs before allocation; what the scene is handed is the
+  normalized board written by `writeFile` (which can enlarge compact JSON via
+  pretty-printing and default fields, bounded by `MAX_ITEMS`, `MAX_LINKS`,
+  `MAX_NOTE_LENGTH` and `MAX_LINK_LABEL_BYTES`). The job beside it holds the
+  palette, the cropped places (at most `MAX_ITEMS` integers) and one verdict
+  per picture name.
 - **Expansion and count.** `boardLimit` refuses a board past 5,000 items,
   20,000 connectors or a 1 MiB note before a stage exists, and the scene asks
   it again of what it reads. Notes are drawn through `notePreview` as on the
@@ -1062,3 +1152,87 @@ Validation on `omarchy-dev 4.0.0.r8160.gaf101a6-1`, Qt 6.12.0, Quickshell
   capability (`desktop/install.sh`).
 - Second-UID filesystem ownership check remains skipped without a second
   account; manual IME composition remains unverified beyond synthetic events.
+
+## 0.7.0 release screen — 2026-12-13
+
+Reviewed every runtime change since `6d95f49` (0.6.0) and the last verified
+marketplace snapshot (`e87a7a27`, 0.5.0):
+
+- **Marketplace #15607 backup & non-regular file finding (`e719b49`):**
+  `BoardFiles.py` `replace_board`, `snapshot`, `restore` and `export` open
+  files once via `open_plain` (`O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`) and bound
+  backup/version copies to `MAX_BOARD_BYTES`; `check` rejects non-regular files
+  via `lstat`.
+- **Editable, labeled connectors (format 9):** `BoardStore.js`, `Board.qml`,
+  `BoardPane.qml`, `BoardImage.qml`, `Commands.qml`, `bin/omarchyform`. Labels
+  are capped at 64 UTF-16 units per connector and 1,280,000 UTF-8 bytes per
+  board (`linkLabelLimit`), rendered as plain `fillText` chips, edited through
+  `LineField` (never `TextInput`), and bounded across undo/redo history
+  (`keepSteps`). Cost trace recorded in
+  [Connector labels — 2026-12-13](#connector-labels--2026-12-13).
+- **Security and adversarial hardening sweep:**
+  - `BoardFiles.py` + `BoardSession.qml` + `BoardPersistence.qml`: replaced
+    blocking reload `FileView` + separate size stat with single-descriptor
+    bounded `peek` returning `<revision>\n<bytes>`, retaining prior expected
+    revision until reconciliation verifies the peeked descriptor, blocking
+    saves across queued reconciliations, separating explicit `version_mode ==
+    "fresh"` creation from missing-file recreation, ignoring `persistence.contents`
+    outside in-flight writes, settling active pointer gestures before
+    switch/leave/restore, draining `pendingBoard` on no-op reconciliation,
+    clearing `pendingRestore` on conflict/failure/reload, tracking
+    `emptyAllowed` for deliberate empty-board retries, handling `OverflowError`
+    and invalid timestamps in `keep_version`, capping `versions` output at 200,
+    checking resolved private subdirectories on `export`, clearing stale
+    versions on `publish`, and treating post-publish/post-export staging unlink
+    as best-effort.
+  - `BoardProcess.qml`: wraps native `Process` calls in `BoardExchange.qml`,
+    `Omarchyform.qml` and `BoardLibrary.qml` so silent launch failures emit
+    `exited(127, 0)`.
+  - `BoardExchange.qml` + `BoardStore.js` + `BoardFiles.sh` + `BoardImage.qml`:
+    single-parse imports, `MAX_BUNDLE_IMAGES = 128`, live-only unbundling,
+    batched `discardimages` cleanup (arg cap 130) retained through confirmed
+    publication, full import/export parity (`MAX_BUNDLE_IMAGES`, per-item
+    `exportBudget`, `MAX_BOARD_BYTES`), `bundleimages` read-byte bounding,
+    `clipcopyimage` target validation, prototype-safe image-name maps, and
+    `BoardImage.releaseScene()` on export end/failure/timeout.
+  - `Omarchyform.qml` + `BoardDocument.qml` + `BoardPane.qml`: conflict-copy
+    intervening-edit guard, `switchDocToExisting` deduplication on delayed
+    split switches, `paneVisible` + `exchangeDocSerial` guards when closing an
+    importing pane, unconditional `editIndex = -1` on reload, explicit pane
+    ownership on canvas paste, single-parse 64 KiB `parsePayload`, and
+    `exchangeIdle` summon gating.
+  - `bin/omarchyform`, `desktop/install.sh`, `tests/security.js`: single-pass
+    `parseFlags` (rejecting flag/value confusion and empty `--out`/`--colors`),
+    bounded `readTextBounded` + end-to-end 120-second `renderDeadline`,
+    canonical 1–9 digit entry version validation (`^[1-9][0-9]{0,8}$`), and
+    `kit/` static guards (`bareParse`, `dropPolicy`).
+
+No new runtime dependencies, listening sockets, network calls or `TextInput`
+controls were introduced.
+
+Validation on `omarchy-dev 4.6.0.r9018.g8329a59-1`, Qt 6.12.1 (plus Qt 6.12.0
+clipboard probe), Quickshell 0.3.2 (`0.3.2.r7.g2b4501a-18`), Hyprland 0.57.2:
+
+- `OMARCHYFORM_STRICT=1 ./tests/run` (with `shellcheck 0.11.0`): passed (176
+  store tests, all controller/split/windowmode/exchange/editing/keyboard/
+  contract/filesystem/desktop/cli/i18n/render/export/security suites, `lint:qml`
+  217 warnings vs 245 baseline with 9 kinds down, 278 Qt UI tests, 13 QML
+  suites).
+- `prlimit`-bounded `tests/private-files.py` and `tests/versions-files.py`:
+  passed; second-UID `unshare -r --map-users=auto --map-groups=auto node
+  tests/filesystem.js`: passed with 0 skips.
+- Real Qt `QImageReader` media probe: 23/23 fixtures agreed with
+  `BoardFiles.sh checkimages`.
+- `npm run test:clipboard` (Qt 6.12.1 + Qt 6.12.0), `npm run test:drop`,
+  `npm run test:wayland` (6/6), `npm run test:paste`, `npm run test:omarchy`,
+  `npm run test:windowmode`, `npm run test:hold`, and
+  `node tests/omarchy.js --live --link-history`: passed.
+- `OMARCHYFORM_STRICT=1 npm run test:hostile`: passed (44/44 session/canvas
+  hostile boards within budget + 44/44 CLI render checks).
+- `omarchy plugin validate .`: passed.
+- `npm run review:marketplace` (pinned `05b8c424`) and `-- --latest`
+  (`98b00179`): passed with 0 findings and only the documented `installer`
+  capability (`desktop/install.sh`).
+- Manual live desktop observations still open beyond synthetic/isolated suites:
+  interactive `xdg-desktop-portal` `FileDialog` cancel/URL flow, real IME
+  composition, Orca/AT-SPI readout, and independent usability sessions.

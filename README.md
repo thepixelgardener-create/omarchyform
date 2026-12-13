@@ -44,13 +44,17 @@ Updating, the optional desktop entry and removing it are in the
 | `Z` | Unglue: an arrow lets go of both ends, a shape of every arrow on it |
 | `esc` | Stop typing; press again to close the board |
 | `h` `j` `k` `l` | Move to the nearest note that way |
-| `x`, move, `x` | Connect two items |
+| `x`, move, `x` | Connect two items with a straight arrow |
+| `.` → **Connections…** | Choose a connector on the selected item |
+| `enter` on a connector | Edit its label, then press `enter` to save |
 | `u` | Undo |
 | `:` | Run any command by name, with its key shown beside it |
 | `?` | Every key |
 
 You do not have to learn the keys first: `:` lists every command, and `.` or a
 right-click lists what can be done with the selection. The mouse works too.
+Double-click a connector to label it. Try branching from “Ready?” to “Ship”
+and “Revise”, then label the arrows “yes” and “no”.
 
 ## What it does
 

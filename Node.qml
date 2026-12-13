@@ -67,7 +67,7 @@ Item {
   // guard, clearing the model made every note the one being edited on its way
   // out: each handed its whole text to the editor to lay out, and reloading a
   // shared board of fifteen long notes held the shell for 56s.
-  readonly property bool cursor: node.index >= 0 && node.ctl.selectedIndex === node.index
+  property bool cursor: node.index >= 0 && node.ctl.selectedIndex === node.index
   readonly property bool marked: node.live && node.ctl.isMarked(node.iid)
   // The cursor and a mark both read as selected; the cursor keeps the heavier
   // outline so you can still tell where the keyboard is.
@@ -75,9 +75,8 @@ Item {
   // What x or z started on, drawn heavier until the second item is chosen.
   readonly property bool linkSource: node.ctl.linkingFrom === node.iid || node.ctl.gluingFrom === node.iid
   readonly property bool editing: node.index >= 0 && node.ctl.editIndex === node.index
-  // What the note is actually drawing, so a test can read it back rather than
-  // photograph it.
-  readonly property string previewText: shown.text
+  // The text handed to the preview, bounded independently of the editor.
+  readonly property string previewText: node.itext === "" ? "" : Store.notePreview(node.itext)
   readonly property bool isLine: Store.isLine(node.kind)
   readonly property var lineEnds: node.isLine ? Store.lineEnds(node.ctl.items.get(node.index)) : ({ax: 0, ay: 0, bx: 1, by: 1})
   readonly property bool isNote: node.kind === "note"
@@ -93,7 +92,8 @@ Item {
   // until both are done. An export waits for this to clear on every item
   // before it takes its picture; a picture that failed or was refused has
   // finished loading too, and draws as a line saying so.
-  readonly property bool pictureLoading: node.isImage && (picture.status === Image.Loading || node.pictureState === "waiting")
+  readonly property Image picture: imageLoader.item as Image
+  readonly property bool pictureLoading: node.isImage && (!node.picture || node.picture.status === Image.Loading || node.pictureState === "waiting")
   readonly property bool painted: node.kind === "ellipse" || node.kind === "diamond"
   readonly property bool foundMatch: node.live && node.ctl.matchesFind(node.itext)
   readonly property bool emphasised: node.selected || node.linkSource
@@ -141,12 +141,8 @@ Item {
   width: node.iw
   height: node.ih
 
-  onXChanged: node.ctl.repaintLinks()
-  onYChanged: node.ctl.repaintLinks()
-  onWidthChanged: node.ctl.repaintLinks()
-  onHeightChanged: node.ctl.repaintLinks()
-
-  onEditingChanged: if (!editing) textViewport.contentY = 0
+  // Board watches the item model for connector changes, including in
+  // the other pane. Creating a delegate needs no paint per dimension.
 
   function set(role, value) { node.ctl.items.setProperty(node.index, role, value) }
 
@@ -164,42 +160,49 @@ Item {
   // Inside the frame, so the tint still reads as a border and a selection
   // still shows. Aspect is preserved: a resize letterboxes rather than
   // stretches, which is what a picture on a board should do.
-  Image {
-    id: picture
+  // Only a picture needs an image decoder and a missing-file label. Keep
+  // both alive off screen, so export still waits for every picture.
+  // qmllint disable unqualified
+  Loader {
+    id: imageLoader
     anchors.fill: parent
     anchors.margins: node.theme.borderWidth
-    visible: node.isImage
-    source: node.isImage ? node.ctl.imagePath(node.isrc) : ""
-    fillMode: Image.PreserveAspectFit
-    asynchronous: true
-    cache: false
-    mipmap: true
-    smooth: true
-  }
+    active: node.isImage
+    sourceComponent: Image {
+      id: photo
+      source: node.isImage ? node.ctl.imagePath(node.isrc) : ""
+      fillMode: Image.PreserveAspectFit
+      asynchronous: true
+      cache: false
+      mipmap: true
+      smooth: true
 
-  // A board can outlive the picture it points at: an image folder cleared by
-  // hand, or a board copied to another machine without it. Say so rather than
-  // leaving an empty box that looks like a bug, and say why when the file is
-  // there but was refused.
-  Text {
-    objectName: "picture-note"
-    textFormat: Text.PlainText
-    anchors.centerIn: parent
-    width: parent.width - node.theme.sp(16)
-    visible: node.isImage && (picture.status === Image.Error || (node.pictureState !== "" && node.pictureState !== "waiting"))
-    text: node.pictureState === "" || node.pictureState === "missing" ? node.ctl.t("missing image") + "\n" + node.isrc
-        : node.ctl.t("picture not shown") + "\n" + node.isrc + "\n" + node.ctl.tv(node.pictureState)
-    horizontalAlignment: Text.AlignHCenter
-    wrapMode: Text.Wrap
-    elide: Text.ElideMiddle
-    maximumLineCount: 3
-    // Same reason as the header: a theme's muted can sit on top of its own
-    // background, and "missing image" is the one line that has to be readable.
-    opacity: 0.85
-    color: node.theme.foreground
-    font.family: node.theme.fontFamily
-    font.pixelSize: node.theme.fontBody
+      // A board can outlive the picture it points at: an image folder cleared by
+      // hand, or a board copied to another machine without it. Say so rather than
+      // leaving an empty box that looks like a bug, and say why when the file is
+      // there but was refused.
+      Text {
+        objectName: "picture-note"
+        textFormat: Text.PlainText
+        anchors.centerIn: parent
+        width: node.width - node.theme.sp(16)
+        visible: photo.status === Image.Error || (node.pictureState !== "" && node.pictureState !== "waiting")
+        text: node.pictureState === "" || node.pictureState === "missing" ? node.ctl.t("missing image") + "\n" + node.isrc
+            : node.ctl.t("picture not shown") + "\n" + node.isrc + "\n" + node.ctl.tv(node.pictureState)
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.Wrap
+        elide: Text.ElideMiddle
+        maximumLineCount: 3
+        // Same reason as the header: a theme's muted can sit on top of its own
+        // background, and "missing image" is the one line that has to be readable.
+        opacity: 0.85
+        color: node.theme.foreground
+        font.family: node.theme.fontFamily
+        font.pixelSize: node.theme.fontBody
+      }
+    }
   }
+  // qmllint enable unqualified
 
   // Geometry, not a picture of geometry. A Canvas rasterises at the item's own
   // size and the board then magnifies it with the world transform, so a shape
@@ -293,155 +296,162 @@ Item {
     color: node.outline
   }
 
-  Flickable {
-    id: textViewport
-    visible: !node.isImage && !node.isLine
-    anchors.fill: parent
-    anchors.margins: node.theme.sp(14)
-    anchors.topMargin: node.isNote ? header.height + node.theme.sp(14) : node.theme.sp(14)
-    contentWidth: width
-    contentHeight: editor.item ? editor.item.height : shown.height
-    clip: true
-    interactive: node.editing
-    boundsBehavior: Flickable.StopAtBounds
-
-  // Untrusted canvas text stays literal in previews and exports.
-  Text {
-    id: shown
-    objectName: "note-text"
-    visible: !node.editing
-    width: textViewport.width
-    height: Math.max(textViewport.height, contentHeight)
-    text: Store.notePreview(node.itext)
-    textFormat: Text.PlainText
-    color: node.theme.foreground
-    font.family: node.theme.fontFamily
-    font.pixelSize: node.theme.fontSubtitle
-    wrapMode: node.longRun ? Text.WrapAnywhere : Text.Wrap
-    clip: true
-    horizontalAlignment: node.isNote ? Text.AlignLeft : Text.AlignHCenter
-    verticalAlignment: node.isNote ? Text.AlignTop : Text.AlignVCenter
-  }
-
-  // The editor exists only while the note is being typed in, and is made
-  // again, from the board's version of the note, each time the caret arrives.
-  // One per item, unused, was a third of what a 5,000-item board cost to open
-  // (tests/hostile.js), and bound to `itext` it laid every note's text out a
-  // second time. A paste answered after it has gone finds no field to land in.
+  // Keep short previews ready for a pan. Laying out every long preview
+  // on a large board can mean shaping 20 million characters on open.
+  // Editing stays live off screen, even after the last backspace, and
+  // export has culling off so every preview is present.
+  // qmllint disable unqualified
   Loader {
-    id: editor
-    active: node.editing
-    onLoaded: editor.item.begin()
-    sourceComponent: Component {
-      TextEdit {
-        id: body
-        objectName: "note-editor"
-        width: textViewport.width
-        height: Math.max(textViewport.height, contentHeight)
+    anchors.fill: parent
+    active: !node.isLine && !node.isImage && (node.editing
+      || (node.itext !== "" && (node.itext.length < 512 || node.live)))
+    sourceComponent: Item {
+      // Untrusted canvas text stays literal in previews and exports.
+      Text {
+        id: shown
+        objectName: "note-text"
+        visible: !node.editing
+        anchors.fill: parent
+        anchors.margins: node.theme.sp(14)
+        anchors.topMargin: node.isNote ? header.height + node.theme.sp(14) : node.theme.sp(14)
+        text: node.previewText
+        textFormat: Text.PlainText
         color: node.theme.foreground
         font.family: node.theme.fontFamily
         font.pixelSize: node.theme.fontSubtitle
-        wrapMode: node.longRun ? TextEdit.WrapAnywhere : TextEdit.Wrap
+        wrapMode: node.longRun ? Text.WrapAnywhere : Text.Wrap
         clip: true
-        // Pinned: board files are shareable, and RichText here would let someone
-        // else's board inject markup into yours.
-        textFormat: TextEdit.PlainText
-        horizontalAlignment: node.isNote ? TextEdit.AlignLeft : TextEdit.AlignHCenter
-        verticalAlignment: node.isNote ? TextEdit.AlignTop : TextEdit.AlignVCenter
-        selectByMouse: true
-        persistentSelection: true
-        readOnly: !node.ctl.canEdit || node.ipinned
-        enabled: !node.ipinned && !node.ctl.showPinned
-        // Guarded so the model write cannot bounce back and reset the caret, and
-        // so being handed the note when the caret arrives is never an edit.
-        onTextChanged: {
-          if (!body.wantsEdit || !node.ctl.canEdit || text === node.itext) return
-          // A paste into the editor does not go through the clipboard helper's
-          // limit, and two pastes would make a note this board then refuses to
-          // open. The change is not kept, and is undone once the editor has
-          // finished making it.
-          if (text.length > Store.MAX_NOTE_LENGTH) { Qt.callLater(body.refuseOverlong); return }
-          node.set("itext", text)
-          node.ctl.scheduleSave()
-        }
-        function refuseOverlong() {
-          if (body.text.length <= Store.MAX_NOTE_LENGTH) return
-          var at = Math.min(body.cursorPosition, node.itext.length)
-          body.text = node.itext
-          body.cursorPosition = at
-          node.ctl.flash(node.ctl.t("A note holds up to 1 MB of text"))
-        }
-        onActiveFocusChanged: if (!activeFocus) node.ctl.flushSave()
-        // Editing can end without the caret leaving first: another item selected,
-        // another board opened. The editor goes, and what was typed is saved.
-        Component.onDestruction: if (activeFocus) node.ctl.flushSave()
-        Keys.onEscapePressed: node.ctl.stopEditing()
-        // What a paste may bring in, for BoardExchange.pasteInto. Qt's own paste
-        // reads everything the clipboard's owner sends before onTextChanged can
-        // count it, and an owner that never stops sending takes the shell's memory
-        // with it; so the paste keys are taken from the editor here, and the
-        // clipboard helper reads the text instead, at most 1 MiB of it. The middle
-        // button never reaches the editor: Board.qml's pan surface takes it.
-        readonly property bool takesPaste: body.wantsEdit
-        readonly property int pasteLimit: Store.MAX_NOTE_LENGTH
-        readonly property bool pasteLines: true
+        horizontalAlignment: node.isNote ? Text.AlignLeft : Text.AlignHCenter
+        verticalAlignment: node.isNote || contentHeight > height ? Text.AlignTop : Text.AlignVCenter
+      }
 
-        Keys.onPressed: function(event) {
-          if (event.matches(StandardKey.Paste)) {
-            event.accepted = true
-            if (!body.readOnly) node.ctl.pasteInto(body)
-            return
+      // Only a live editor needs a scrollable viewport. A new one starts
+      // at the caret and disappears with the field on every exit.
+      Loader {
+        id: editor
+        anchors.fill: shown
+        active: node.editing
+        // qmllint enable unqualified
+        onLoaded: editor.item.begin()
+        sourceComponent: Flickable {
+          id: textViewport
+          contentWidth: width
+          contentHeight: body.height
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          function begin() { body.begin() }
+
+          TextEdit {
+            id: body
+            objectName: "note-editor"
+            width: textViewport.width
+            height: Math.max(textViewport.height, contentHeight)
+            color: node.theme.foreground
+            font.family: node.theme.fontFamily
+            font.pixelSize: node.theme.fontSubtitle
+            wrapMode: node.longRun ? TextEdit.WrapAnywhere : TextEdit.Wrap
+            clip: true
+            // Pinned: board files are shareable, and RichText here would let someone
+            // else's board inject markup into yours.
+            textFormat: TextEdit.PlainText
+            horizontalAlignment: node.isNote ? TextEdit.AlignLeft : TextEdit.AlignHCenter
+            verticalAlignment: node.isNote ? TextEdit.AlignTop : TextEdit.AlignVCenter
+            selectByMouse: true
+            persistentSelection: true
+            readOnly: !node.ctl.canEdit || node.ipinned
+            enabled: !node.ipinned && !node.ctl.showPinned
+            // Guarded so the model write cannot bounce back and reset the caret, and
+            // so being handed the note when the caret arrives is never an edit.
+            onTextChanged: {
+              if (!body.wantsEdit || !node.ctl.canEdit || text === node.itext) return
+              // A paste into the editor does not go through the clipboard helper's
+              // limit, and two pastes would make a note this board then refuses to
+              // open. The change is not kept, and is undone once the editor has
+              // finished making it.
+              if (text.length > Store.MAX_NOTE_LENGTH) { Qt.callLater(body.refuseOverlong); return }
+              node.set("itext", text)
+              node.ctl.scheduleSave()
+            }
+            function refuseOverlong() {
+              if (body.text.length <= Store.MAX_NOTE_LENGTH) return
+              var at = Math.min(body.cursorPosition, node.itext.length)
+              body.text = node.itext
+              body.cursorPosition = at
+              node.ctl.flash(node.ctl.t("A note holds up to 1 MB of text"))
+            }
+            onActiveFocusChanged: if (!activeFocus) node.ctl.flushSave()
+            // Editing can end without the caret leaving first: another item selected,
+            // another board opened. The editor goes, and what was typed is saved.
+            Component.onDestruction: if (activeFocus) node.ctl.flushSave()
+            Keys.onEscapePressed: node.ctl.stopEditing()
+            // What a paste may bring in, for BoardExchange.pasteInto. Qt's own paste
+            // reads everything the clipboard's owner sends before onTextChanged can
+            // count it, and an owner that never stops sending takes the shell's memory
+            // with it; so the paste keys are taken from the editor here, and the
+            // clipboard helper reads the text instead, at most 1 MiB of it. The middle
+            // button never reaches the editor: Board.qml's pan surface takes it.
+            readonly property bool takesPaste: body.wantsEdit
+            readonly property int pasteLimit: Store.MAX_NOTE_LENGTH
+            readonly property bool pasteLines: true
+
+            Keys.onPressed: function(event) {
+              if (event.matches(StandardKey.Paste)) {
+                event.accepted = true
+                if (!body.readOnly) node.ctl.pasteInto(body)
+                return
+              }
+              if ((event.modifiers & Qt.ControlModifier) === 0) return
+              if (event.key === Qt.Key_N) node.ctl.newBoard()
+              else if (event.key === Qt.Key_S) node.ctl.flushSave()
+              else return
+              event.accepted = true
+            }
+
+            readonly property bool wantsEdit: node.editing
+            // The editor holds a copy of the note, not the note: it is handed the
+            // board's version each time the caret arrives, so whatever changed the
+            // item meanwhile — an undo restores the note on screen, which reads
+            // `itext` directly — is what it shows.
+            function begin() {
+              body.text = node.itext
+              forceActiveFocus()
+              cursorPosition = length
+            }
+            onCursorRectangleChanged: if (wantsEdit) {
+              if (cursorRectangle.y < textViewport.contentY) textViewport.contentY = cursorRectangle.y
+              else if (cursorRectangle.y + cursorRectangle.height > textViewport.contentY + textViewport.height)
+                textViewport.contentY = cursorRectangle.y + cursorRectangle.height - textViewport.height
+            }
           }
-          if ((event.modifiers & Qt.ControlModifier) === 0) return
-          if (event.key === Qt.Key_N) node.ctl.newBoard()
-          else if (event.key === Qt.Key_S) node.ctl.flushSave()
-          else return
-          event.accepted = true
         }
+      }
 
-        readonly property bool wantsEdit: node.editing
-        // The editor holds a copy of the note, not the note: it is handed the
-        // board's version each time the caret arrives, so whatever changed the
-        // item meanwhile — an undo restores the note on screen, which reads
-        // `itext` directly — is what it shows.
-        function begin() {
-          body.text = node.itext
-          forceActiveFocus()
-          cursorPosition = length
-        }
-        onCursorRectangleChanged: if (wantsEdit) {
-          if (cursorRectangle.y < textViewport.contentY) textViewport.contentY = cursorRectangle.y
-          else if (cursorRectangle.y + cursorRectangle.height > textViewport.contentY + textViewport.height)
-            textViewport.contentY = cursorRectangle.y + cursorRectangle.height - textViewport.height
+      // qmllint disable unqualified
+      // More text than fits. A tinted tab in the corner rather than an ellipsis in
+      // the text colour, which read as punctuation belonging to the note.
+      Rectangle {
+        // Bottom left: the resize grip owns the other corner, and two marks in one
+        // corner read as one confusing thing.
+        anchors.left: parent.left
+        anchors.bottom: parent.bottom
+        anchors.margins: node.theme.borderWidth
+        width: node.theme.sp(22)
+        height: node.theme.sp(14)
+        visible: shown.contentHeight > shown.height && !node.editing
+        color: node.theme.tintBorder(node.itint, true)
+        radius: node.theme.cornerRadius > 0 ? node.theme.sp(3) : 0
+        Text {
+          textFormat: Text.PlainText
+          anchors.centerIn: parent
+          text: "…"
+          color: node.theme.canvasBackground
+          font.family: node.theme.fontFamily
+          font.pixelSize: node.theme.fontBody
         }
       }
     }
   }
-
-  }
-
-  // More text than fits. A tinted tab in the corner rather than an ellipsis in
-  // the text colour, which read as punctuation belonging to the note.
-  Rectangle {
-    // Bottom left: the resize grip owns the other corner, and two marks in one
-    // corner read as one confusing thing.
-    anchors.left: parent.left
-    anchors.bottom: parent.bottom
-    anchors.margins: node.theme.borderWidth
-    width: node.theme.sp(22)
-    height: node.theme.sp(14)
-    visible: !node.isLine && shown.contentHeight > textViewport.height && !node.editing
-    color: node.theme.tintBorder(node.itint, true)
-    radius: node.theme.cornerRadius > 0 ? node.theme.sp(3) : 0
-    Text {
-      textFormat: Text.PlainText
-      anchors.centerIn: parent
-      text: "…"
-      color: node.theme.canvasBackground
-      font.family: node.theme.fontFamily
-      font.pixelSize: node.theme.fontBody
-    }
-  }
+  // qmllint enable unqualified
 
   // Drag anywhere. Steps aside the moment this item is being edited, so the
   // caret still works.
@@ -487,12 +497,12 @@ Item {
     }
     onPositionChanged: function (mouse) {
       if (mouse.buttons !== Qt.LeftButton) return
-      drag(mouse.x, mouse.y, (mouse.modifiers & Qt.ShiftModifier) !== 0)
+      dragItem(mouse.x, mouse.y, (mouse.modifiers & Qt.ShiftModifier) !== 0)
     }
     // The drag, apart from the event it came in: x, y in the item, and free
     // when shift is held. Qt 6.4's test events cannot hold shift through a
     // move, so its test hands that in here, as it does to a line end's aim.
-    function drag(mx, my, free) {
+    function dragItem(mx, my, free) {
       if (node.ipinned || !node.ctl.canEdit || node.ctl.linkingFrom >= 0 || !pressed) return
       if (dragging && !node.ctl.pointerEdit) return
       var dx = mx - pressX
@@ -510,7 +520,7 @@ Item {
     }
     onCanceled: { if (dragging) node.ctl.finishPointerEdit(true); dragging = false }
     onDoubleClicked: {
-      if (node.isLine || node.ipinned || !node.ctl.canEdit || node.ctl.linkingFrom >= 0) return
+      if (node.isLine || node.isImage || node.ipinned || !node.ctl.canEdit || node.ctl.linkingFrom >= 0) return
       node.ctl.pushUndo()
       node.ctl.editIndex = node.index
     }

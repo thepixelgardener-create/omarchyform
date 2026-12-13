@@ -47,13 +47,17 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-versions-') as directory:
     # A stale folder under a new board's name is another board's, and goes.
     kept.mkdir(parents=True)
     (kept / '20200101-000000.json').write_bytes(b'somebody else')
-    # Written over whatever is there, as an open board is once its file went
-    # missing under it, it is the same board, and its versions stay.
+    # Written over whatever is there — or recreated against expected='' with
+    # mode='spaced' after its file went missing under an open board — it is the
+    # same board, and its versions stay.
     assert commit(b'one', expected='-').returncode == 0
     assert names(kept) == ['20200101-000000.json'], 'a board written back after it went missing keeps its versions'
     board.unlink()
-    # Expected to be new, it is.
-    assert commit(b'one', expected='').returncode == 0
+    assert commit(b'one', mode='spaced', expected='').returncode == 0
+    assert names(kept) == ['20200101-000000.json'], 'recreating a missing open board with expected="" keeps its versions'
+    board.unlink()
+    # Explicitly created as a fresh board: stale versions under that name go.
+    assert commit(b'one', mode='fresh', expected='').returncode == 0
     assert not kept.exists(), 'a new board does not inherit versions left under its name'
 
     # The first save over a board keeps what it replaced.
@@ -147,6 +151,7 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-versions-') as directory:
     for name in list(names(kept)):
         (kept / name).unlink()
     kept.rmdir()
+    assert run('commit', [board, backup, lock, '-', boards, backups], b'plain').returncode == 0
     kept.write_bytes(b'in the way')
     assert commit(b'saved anyway').returncode == 0 and board.read_bytes() == b'saved anyway'
     kept.unlink()
@@ -161,6 +166,28 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-versions-') as directory:
     # A save that says nothing about versions keeps none, as before.
     assert run('commit', [board, backup, lock, '-', boards, backups], b'plain').returncode == 0
     assert not kept.exists()
+
+    # Invalid timestamps and datetime.max boundary never break saves or version listing,
+    # and versions output is bounded at MAX_VERSIONS_LISTED on the helper side.
+    kept.mkdir(parents=True, exist_ok=True)
+    (kept / '99999999-999999.json').write_bytes(b'bogus')
+    assert commit(b'past-bogus', 'always').returncode == 0 and board.read_bytes() == b'past-bogus'
+    listed_valid = run('versions', [kept, versions]).stdout.decode()
+    assert '99999999-999999.json' not in listed_valid
+    (kept / '99991231-235959.json').write_bytes(b'maxdate')
+    assert commit(b'past-maxdate', 'always').returncode == 0 and board.read_bytes() == b'past-maxdate'
+    for name in list(names(kept)):
+        (kept / name).unlink()
+    for i in range(215):
+        day = 1 + (i // 24)
+        hour = i % 24
+        (kept / f'202101{day:02d}-{hour:02d}0000.json').write_bytes(b'v')
+    capped = [line for line in run('versions', [kept, versions]).stdout.decode().splitlines() if line]
+    assert len(capped) == 200, len(capped)
+    for name in list(names(kept)):
+        (kept / name).unlink()
+    kept.rmdir()
+    assert run('commit', [board, backup, lock, '-', boards, backups], b'plain').returncode == 0
 
     # A board's versions go where it goes: renamed, into the trash, back out,
     # and gone for good with it. Whatever was left at the new name by a board

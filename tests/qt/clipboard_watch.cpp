@@ -67,7 +67,7 @@ int main(int argc, char **argv)
     }
     view.show();
     settle(300);
-    for (const auto *name : {"browser-field", "find-field", "command-query"}) {
+    for (const auto *name : {"browser-field", "find-field", "command-query", "connector-label"}) {
         if (view.rootObject()->findChildren<QObject *>(QString::fromLatin1(name)).size() != 2) {
             std::fprintf(stderr, "FAIL: missing production fields: %s\n", name);
             return 2;
@@ -77,11 +77,25 @@ int main(int argc, char **argv)
 
     QObject *scene = view.rootObject();
     QClipboard *clipboard = QGuiApplication::clipboard();
-    for (int step = 0; step < 13; ++step) {
+    for (int step = 0; step < 14; ++step) {
         QVariant name;
         if (!QMetaObject::invokeMethod(scene, "prepare", Q_RETURN_ARG(QVariant, name), Q_ARG(QVariant, step))) return 2;
         if (name.toString().isEmpty()) return 2;
         settle(100);
+        if (name.toString() == "connector label") {
+            auto *editor = view.activeFocusItem();
+            if (!editor || editor->objectName() != "connector-label") {
+                std::fprintf(stderr, "FAIL: connector label field did not take focus\n");
+                return 1;
+            }
+            QInputMethodEvent commit;
+            commit.setCommitString(QString(65, 'x'));
+            QCoreApplication::sendEvent(editor, &commit);
+            if (editor->property("text").toString() != QString(64, 'x')) {
+                std::fprintf(stderr, "FAIL: connector label did not bound an IME commit\n");
+                return 1;
+            }
+        }
         for (int i = 0; i < 6; ++i) {
             change(QClipboard::Clipboard);
             if (clipboard->supportsSelection())

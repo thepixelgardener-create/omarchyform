@@ -4,6 +4,289 @@ Written by `npm run bench:scene -- --record` on 2026-09-30. Every frame time quo
 changelog was measured here; a frame time without the machine under it is
 not a number anyone can check.
 
+## Editable connectors — 2026-12-13
+
+The [0.7 plan](connector-editing-plan.md) sets separate targets for opening
+a board, drawing each gesture and picking one connector. The latest
+measurements follow. Earlier runs below show where the original candidate
+missed those targets.
+
+### After the performance fixes
+
+On the Ryzen 5 PRO 4650U, Qt 6.12.1 drew offscreen in software at 1100×700.
+The working copy had SHA-256 prefixes `58f8fe90` for `Board.qml`, `c0ab31cd`
+for `BoardStore.js`, `f05eeb27` for `Node.qml` and `873004c1` for
+`BoardSession.qml`. Both versions used the same four logical CPUs (8–11).
+Other checks ran on separate cores. Each opening comparison alternated
+`e719b49` and the candidate three times. The numbers are milliseconds.
+
+| Board | e719b49 editable / worst pause | 0.7 editable | 0.7 worst pauses |
+|---|---:|---:|---:|
+| 50 items | 35–56 / 55–83 | 27–29 | 55, 56, 55 |
+| 50, labeled | — | 26–27 | 59, 52, 57 |
+| 500 items | 348–382 / 80–97 | 263–275 | 76, 81, 75 |
+| 500, labeled | — | 261–303 | 83, 77, 87 |
+| 20,000 connectors | 232–260 / 489–714 | 112–117 | 167, 163, 195 |
+| 20,000, labeled | — | 284–310 | 386, 202, 240 |
+| 4,999 labeled neighbors | — | 3,393–3,884 | 289, 285, 297 |
+
+All 21 candidate openings met both targets. The baseline exceeded 500 ms
+twice on `max-links` at 527 and 714 ms. The labeled limit includes a full
+serialization before first paint. In a separate Quickshell session within
+each run, opening that board held the event loop for 171–179 ms. Reloading
+a replacement took 376–387 ms with holds of 164–170 ms.
+
+The board now waits for a connector or preview before indexing new item
+slices. Empty notes skip text layout and scrolling controls exist only
+during an edit. Offscreen notes with 512 or more UTF-16 units defer their
+text layout until visible, selected or edited. PNG export renders all
+previews. An untouched document reuses its normalized text for file
+notifications. The first model change ends that reuse, including a change
+made from the other pane or during a read.
+
+The label grid skips text measurement for covered midpoints and shares
+widths for identical labels within a layout. In a separate comparison with
+the previous candidate, 500 generated layouts with 129,460 connectors
+produced the same rectangles, priority and order. The number of width
+measurements fell from 74,862 to 5,500. On a 20,000-label board the first
+layout in an instrumented run fell from 85 to 10 ms.
+
+One intermediate run of `ordinary-500-labeled` still paused for 105 ms
+when zoomed out. At 20% zoom the dotted pattern traced about 12,000 circles.
+Where a one-pixel radius circle is centered on a pixel boundary at 1×
+display scale, each of its four pixels has coverage π/4. The board now
+fills those pixels directly. Fractional positions, larger circles and
+higher display scales keep the curved path.
+
+For the chains, each phase ran 12 steps per view on each of three
+alternating pairs. These are the medians of the three run medians in
+milliseconds, from `e719b49` to 0.7. All 16 comparisons met the 10% limit.
+The largest increase was 26 to 28 ms for forced pan on 3,000 items at 20%.
+
+| Chain | Zoom | Forced pan | Zoom step | Select | Drag |
+|---|---:|---:|---:|---:|---:|
+| 300 | 100% | 22 → 22 | 24 → 23 | 22 → 21 | 21 → 21 |
+| 300 | 20% | 38 → 39 | 65 → 61 | 35 → 30 | 34 → 33 |
+| 3,000 | 100% | 21 → 21 | 32 → 28 | 23 → 22 | 21 → 21 |
+| 3,000 | 20% | 26 → 28 | 77 → 59 | 25 → 24 | 45 → 44 |
+
+Individual runs varied. The first pair exceeded 10% for the 3,000-item
+overview pan (26 → 30) and drag (36 → 40). The second exceeded it for
+the 300-item 100% drag (21 → 24). The third exceeded it for 3,000-item
+100% zoom (25 → 31) and selection (21 → 26). At 100% the idle frame
+is about 20 ms. Use all three runs when comparing small changes.
+
+On the four dense boards at both zoom levels, four steps per phase, the
+slowest step took 210 ms and the slowest pick took 4 ms. This includes
+both forced repaint and an ordinary pan. A single 100% walk of the
+labeled limit retained 17,306 strokes, spending 85 ms on geometry,
+12 ms on paths and 9 ms laying out 40 labels.
+
+To reproduce, use the common fixtures in the baseline checkout and
+include the labeled cases in the candidate checkout.
+
+```sh
+node tests/hostile.js ordinary-50 ordinary-500 max-links ordinary-50-labeled ordinary-500-labeled max-links-labeled label-neighbors
+node tests/connectors.js --json --frames 12 chain-300 chain-3000
+node tests/connectors.js --json --frames 4 mesh-20000 max-links max-links-labeled mesh-20000-labeled
+```
+
+### Stress cases outside the connector comparison
+
+The full run covered 44 boards. Every board stayed within the two-second
+regression ceiling, including the two files that previously had higher
+ceilings. The scanner can now step past ordinary scalar fields and read
+escaped strings in bounded chunks. `escaped-quotes` held the shell for
+373 ms. A separate probe of `old-history` took 233 ms in the guard and
+511 ms in Qt's parser. The parser still reads the entire file, including
+the 68,000 history records and anything after them.
+
+Eight cases exceeded the 500 ms pause goal in that run. All became
+editable within 10 seconds.
+
+| Fixture | Full run, worst pause (ms) | After limiting text per slice (ms) |
+|---|---:|---:|
+| `notes-words` | 575 | 682 |
+| `notes-unbroken` | 527 | 597 |
+| `notes-markup` | 550 | 547 |
+| `notes-newlines` | 572 | 574 |
+| `notes-tabs` | 570 | 568 |
+| `notes-emoji-zwj` | 816 | 495 |
+| `max-items-previews` | 610 | 636 |
+| `old-history` | 928 | 906 |
+
+The 5,000 long previews became editable in 3,984 ms. The overview drawing
+took a 292 ms frame. The longest pause came from the session, which still
+builds the whole normalized file before it allows edits. The separate PNG
+test drew all 5,000 long previews in 19.1 seconds.
+
+After measurement the session also reset its progress to zero before
+the first deferred slice. Timed slices now yield after accumulating
+524,288 text units as well as after 30 ms, since Qt can lay out the
+text after the insertion returns. A single note stays intact. The
+unsliced CLI and undo fills still take all rows in a single call.
+
+The last column comes from a 13-case rerun with `BoardStore.js` at
+`a5fe17db` and `BoardSession.qml` at `2c8e258a`. Smaller batches help
+when text shaping dominates. They can add time to opening a file full of
+ordinary words. These are individual runs with other tests sharing the
+machine. Two exploratory runs of the joined emoji paused for 510 and
+515 ms, so this case remains close to the target. Seven cases exceeded it
+in the rerun. The labeled 500-item, 20,000-connector and 4,999-neighbor
+boards held for 90, 216 and 331 ms respectively, all within their targets.
+
+### Original candidate
+
+The machine was a Ryzen 5 PRO 4650U with Radeon graphics, Qt 6.12.1,
+Quickshell 0.3.2 and Omarchy 4.6.0.r9018.g8329a59-1. Qt drew offscreen in
+software at 1100×700. Each comparison alternated a clean copy of `e719b49`
+and a separate copy of the working 0.7 tree three times. The benchmark
+uses four steps per phase to keep the pairs close together. The machine was
+shared with other test runs. Treat small differences as provisional.
+
+```sh
+node tests/hostile.js ordinary-50 ordinary-500 max-links
+node tests/connectors.js --frames 4 --json chain-300 chain-3000 mesh-20000 max-links
+```
+
+For 0.7 add `ordinary-50-labeled ordinary-500-labeled max-links-labeled` to
+the first command and `max-links-labeled mesh-20000-labeled` to the second.
+The SHA-256 prefixes of the measured files were `1703e74b` for `Board.qml`
+and `1d970100` for `BoardImage.qml`. For `BoardStore.js` they were `50bd3af6`
+for gestures and `1bd11167` for the final opening, save and PNG checks.
+Between these samples, loading switched to a single ListModel insertion
+and captions at zoom below 100% lost three pixels of vertical padding.
+
+### Opening, saving and exporting
+
+Times are in milliseconds. Each pair of ranges gives time until editable
+and worst pause across the three runs. All editable times met the targets.
+The last column lists every pause above target for the final comparison.
+
+| Fixture | e719b49 editable / pause | 0.7 editable / pause | Over target in ms |
+|---|---:|---:|---|
+| `ordinary-50` | 35–45 / 49–77 | 38–49 / 49–63 | — |
+| `ordinary-50-labeled` | — | 41–104 / 58–73 | — |
+| `ordinary-500` | 387–414 / 81–84 | 352–404 / 79–109 | 0.7 at 109 |
+| `ordinary-500-labeled` | — | 382–532 / 87–126 | 0.7 at 101, 126 |
+| `max-links` | 235–244 / 495–700 | 245–441 / 223–405 | e719b49 at 700, 517 |
+| `max-links-labeled` | — | 428–484 / 448–526 | 0.7 at 522, 526 |
+
+The labeled limit is 20,000 distinct 64-unit ASCII labels, 1,280,000 bytes
+in all. The opening test also serializes the whole board synchronously
+before the first frame, taking 140–141 ms. The real session opened it in
+428–484 ms and reloaded a replacement file in 694–728 ms, holding the event
+loop for at most 448 ms. In an earlier set of three pairs with per-row
+insertion, the only misses were `max-links` at 711 ms on e719b49 and
+`max-links-labeled` at 554, 545 and 560 ms on 0.7. Timing just the model
+fill on open and reload gave 127/106 ms per row sequence and 90/78 ms
+with one insertion.
+
+For a real save, a temporary copy of `tests/hostile/session.qml` replaced
+the external rename with a change to the first label, still 64 ASCII
+characters, and a call to `BoardDocument.save()`. From that change until
+`saving` cleared took 266–274 ms in three runs, with 119–126 ms as the
+longest timer gap. Reading the file back verified the new text and all
+20,000 links. The opening part of these additional runs exceeded 500 ms
+twice, at 518 and 522 ms. The two dense fixtures in
+`node tests/render.js --hostile` took 1,460 ms without labels and 1,897 ms
+with them. Both PNGs fit within 4096 pixels per side and left no stage.
+
+### Drawing and picking
+
+Each frame entry gives the median of three run medians and the worst step
+seen, in milliseconds. The first pan column forces a redraw for comparison
+with the old harness. The second calls `Board.panned()`, which moves the
+existing canvases when every stroke and caption fits. The last column gives
+the worst hit and worst miss on cached geometry.
+
+| 0.7 fixture | Zoom | Forced pan | Actual pan | Zoom step | Select | Drag | Hit / miss |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `max-links` | 100% | 120/145 | 115/142 | 118/136 | 23/42 | 116/180 | 4/3 |
+| | 20% | 122/143 | 20/27 | 151/165 | 21/40 | 126/133 | 6/3 |
+| `max-links-labeled` | 100% | 232/245 | 207/254 | 226/233 | 109/136 | 215/235 | 0/5 |
+| | 20% | 157/178 | 145/169 | 183/242 | 59/76 | 144/171 | 4/4 |
+| `mesh-20000` | 100% | 37/45 | 32/48 | 45/55 | 33/42 | 43/56 | 1/0 |
+| | 20% | 64/72 | 56/64 | 117/143 | 40/41 | 62/79 | 1/1 |
+| `mesh-20000-labeled` | 100% | 55/68 | 44/54 | 45/59 | 31/38 | 46/77 | 0/1 |
+| | 20% | 133/187 | 110/136 | 170/219 | 84/101 | 114/167 | 1/1 |
+
+On e719b49 the 100% `max-links` medians were 485 ms for forced pan, 503 ms
+for zoom, 479 ms for selection and 491 ms for drag. The runs over 500 ms
+had worst steps of 504, 540 and 519 ms for zoom, 549 ms for selection and
+541 ms for drag. At 20% the four medians were 207, 245, 213 and 211 ms.
+None of the old mesh runs or new dense runs exceeded 500 ms. A zero in the
+table is below the timer's millisecond resolution.
+
+- Changing selection redrew the accent and label canvas alone. At 20%
+  `max-links` also reused the base on all twelve actual pan steps. The
+  long captions could reach beyond the viewport, so those pans redrew it.
+- The label grid measures one candidate per center cell and checks nearby
+  occupied boxes. On `max-links-labeled` at 100%, 17,306 retained strokes
+  took 85 ms of geometry and 12 ms of path building. Layout took 45 ms
+  for 50 displayed labels. At 20% the same three costs were 82, 13 and
+  24 ms with six labels. The 20% labeled mesh retained 1,637 strokes
+  and laid out 380 labels in 30 ms.
+- An exploratory opaque layer flattened translucent crossings and still
+  took 526/531 ms for a dense labeled zoom at 100%. A one-pixel smoothed
+  variant took 414/438 ms. The final dense base uses a one-pixel stroke
+  without antialiasing above 2,000 visible connectors. It keeps crossing
+  opacity at the cost of stepped diagonals. Ordinary views, highlights
+  and exports keep smooth edges. Median 100% zoom raster time on
+  `max-links` fell from 410 to 30 ms.
+
+The chain target is a 10% limit on increases in each phase median. The
+table shows e719b49 → 0.7 in milliseconds, with misses in bold. At this
+size the idle frame itself was about 20 ms.
+
+| Chain | Zoom | Forced pan | Zoom step | Select | Drag |
+|---|---:|---:|---:|---:|---:|
+| 300 items | 100% | 22 → 24 | **24 → 27** | 22 → 21 | **21 → 24** |
+| | 20% | 33 → 35 | 64 → 64 | 26 → 27 | **31 → 35** |
+| 3,000 items | 100% | 21 → 21 | 32 → 32 | **21 → 30** | **23 → 28** |
+| | 20% | **29 → 33** | **75 → 84** | 27 → 24 | 39 → 35 |
+
+### Follow-up on the 0.7 candidate
+
+The final pass skips offscreen caption layout while retaining crossing
+strokes, hides the overlay when there is nothing to draw and counts ASCII
+label bytes in a native scan. On 20,000 full-length ASCII labels the byte
+count took 9 ms in Qt, down from 63–64 ms. The [history
+probe](security-review.md#connector-labels--2026-12-13) also measures edits,
+undo and redo at that limit.
+
+Three more pairs used the commands above on the same machine, again shared
+with the test suite. Here `Board.qml` was `07e325f8` and `BoardStore.js` was
+`5a33de4e`. All ordinary boards met both targets. The 50-item boards took
+41–104 ms to become editable with pauses of 58–85 ms, the 500-item boards
+392–506 ms with pauses of 84–100 ms. These ranges include both labeled and
+unlabeled boards. The baseline missed once at 503 ms on `max-links`.
+
+| 20,000 connectors | Editable | Worst pauses in the three runs |
+|---|---:|---:|
+| Plain | 231–283 ms | 196, 201, 243 ms |
+| Labeled | 352–379 ms | 536, 512, 575 ms |
+
+Across the four dense interaction fixtures the slowest step in a follow-up
+run took 289 ms and no pick took over 5 ms. Four chain medians exceeded the
+10% target. At 100% on 300 items, forced pan rose from 21 to 24 ms.
+At 100% on 3,000 items, zoom rose from 28 to 31 ms, selection from 21 to
+29 ms and drag from 22 to 25 ms. All eight 20% comparisons met the target.
+
+Skipping paint requests delivered to the hidden overlay (`Board.qml`
+`b20608bc`) gave pauses of 449, 576 and 410 ms on three more runs of
+`max-links-labeled`. The full suite recorded 557 ms, including a synchronous
+140 ms serialization before first paint. The corresponding Quickshell
+session was editable in 367 ms with a 390 ms worst hold on reload. These
+results leave the 500 ms opening target unresolved.
+
+On `label-neighbors`, the board with 4,999 connections to one item,
+offscreen culling reduced a 959 ms pause to 372 ms. Building and filtering
+the list itself took 101 ms. In the full run the board took 10,232 ms to
+become editable, above the 10 s target, with a 411 ms worst pause. The
+separate run took 7,029 ms to become editable. Run this case alone with
+`node tests/hostile.js label-neighbors`.
+
 ## Targets — 2026-10-26
 
 Two numbers say how a board opens, and each now has a target: the **worst

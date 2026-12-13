@@ -60,12 +60,6 @@ TestCase {
       property int cornerRadius: 0
       property bool isLight: false
       property color dotColor: "#202020"
-      // The shell's summoned-surface tokens. A gradient border on purpose, so
-      // the ring Surface paints for one is drawn under the Qt CI runs too.
-      // The shell's button fills, its section label and glyph sizes, and the
-      // menu's family.
-      readonly property var markupColors: ({ foreground: "#cccccc", accent: "#00ffff",
-                                             urgent: "#ff5555", muted: "#888888" })
       function sp(n) { return n }
       function tintColor(tint) { return "#cccccc" }
       function tintFill(tint, strong) { return "#181818" }

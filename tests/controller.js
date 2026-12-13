@@ -32,9 +32,12 @@ const { controller } = require('./workspace-harness')
   assert.equal(c.writes.length, 0, 'and nothing is written over it')
   c.session.loadBoard(JSON.stringify({ version: 5, nextId: 2, links: [],
     items: [note(1, 'x'.repeat(c.store.MAX_NOTE_LENGTH))] }), false)
+  assert.ok(c.doc.opening && !c.root.canEdit, 'yield between reading a large file and building the model')
+  c.session.fillMore()
   assert.equal(c.session.damaged, false, 'a note exactly at the limit opens')
   assert.equal(c.session.damageReason, '')
   assert.equal(c.items.count, 1)
+  assert.equal(c.items.get(0).itext.length, c.store.MAX_NOTE_LENGTH)
 }
 {
   // More items or connectors than a board holds is opened the same way, and
@@ -467,6 +470,14 @@ console.log('ok — controller: damaged boards, delayed saves, switching, failur
   assert.notEqual(c.workspace.backupPathFor('work/a.json'), c.workspace.backupPathFor('work__a.json'))
   c.workspace.applyState('{"lastBoard":"../outside.json"}')
   assert.equal(c.root.currentBoard, 'a.json')
+}
+{
+  const c = controller()
+  c.session.loadBoard('{"version":5,"items":[{"id":1,"kind":"image","src":"photo.png"}]}', false)
+  c.root.selectedIndex = 0
+  c.root.editSelected()
+  assert.equal(c.root.editIndex, -1, 'a picture has no text editor')
+  assert.equal(c.doc.undoStack.length, 0)
 }
 {
   const c = controller()
@@ -1015,8 +1026,8 @@ console.log('ok — controller: walking the header menu and running its commands
   assert.equal(c.root.paletteQuery, '')
   assert.equal(c.root.paletteIndex, 0, 'opens on the first, ready to run')
   assert.equal(c.root.paletteMatches.length,
-    S.COMMANDS.filter(x => x.listed !== false && !x.group).length,
-    'every command but the ways into this list, each family as its one entry')
+    S.COMMANDS.filter(x => x.listed !== false && !x.group && x.needs !== 'link').length,
+    'the main list includes each family once and hides connector actions without a connector')
 
   // Typing narrows it, and the cursor goes back to the top rather than staying
   // on a row that now means something else.
@@ -1080,7 +1091,7 @@ console.log('ok — controller: walking the header menu and running its commands
   assert.equal(c.root.paletteVisible, true)
   assert.equal(c.root.paletteScope, 'selection')
   assert.ok(c.root.paletteMatches.length > 0)
-  assert.ok(c.root.paletteMatches.every(m => ['target', 'item', 'group', 'texture'].includes(m.needs)),
+  assert.ok(c.root.paletteMatches.every(m => ['target', 'item', 'group', 'texture', 'connections'].includes(m.needs)),
     'only what acts on the selection')
   // Alignment is offered by name, so the second key of the chord is something
   // to learn rather than something to know already: the chord's entry opens
@@ -1162,7 +1173,7 @@ console.log('ok — controller: the command palette and one dispatch for every c
     const c = conflicted()
     assert.equal(c.session.conflict, true, 'a refused write raises the question')
     assert.equal(c.items.count, 2, 'and the edits are still on screen')
-    assert.equal(c.session.revision, 'rev-external', 'with what is on disk now recorded')
+    assert.equal(c.session.revision, 'rev-1', 'unadopted external revision is not recorded as our baseline')
     assert.equal(c.root.diskChanged, true, 'which the board says out loud')
 
     // Everything that is not a choice leaves both versions alone.
@@ -1221,6 +1232,33 @@ console.log('ok — controller: the command palette and one dispatch for every c
     assert.equal(c.session.conflict, false)
     assert.equal(c.items.get(1).itext, 'and more of theirs', 'now the board takes the disk version')
     assert.match(c.root.statusText, /a-mine\.json/, 'and says where the other one went')
+  }
+
+  {
+    // Both files contain the same pair. The copy keeps the local label and
+    // direction, while the original takes the changes from disk only once
+    // the publisher acknowledges the copy.
+    const c = controller()
+    const original = JSON.parse(disk(['start', 'finish']))
+    original.links = [{ from: 1, to: 2 }]
+    c.session.loadBoard(JSON.stringify(original), false)
+    c.session.revision = 'rev-1'
+    c.root.selectLink(1, 2)
+    c.root.beginLinkEdit()
+    c.root.commitLinkEdit('local ✓')
+    const theirs = { ...original, version: 9, links: [{ from: 2, to: 1, label: 'external' }] }
+    c.refuse(JSON.stringify(theirs))
+    assert.equal(c.session.conflict, true)
+    c.root.conflictSaveCopy()
+    const copy = JSON.parse(c.exchange.copies[0].text)
+    assert.equal(copy.version, 9)
+    assert.deepEqual(copy.links, [{ from: 1, to: 2, label: 'local ✓' }])
+    assert.equal(c.root.selectedLink.label, 'local ✓')
+    c.session.keptAsCopy('a-mine.json')
+    assert.equal(c.session.conflict, false)
+    assert.deepEqual(S.linkRows(c.links), theirs.links)
+    assert.equal(c.root.selectedLink, null, 'the previous selection does not survive replacement')
+    assert.equal(c.doc.undoStack.length, 0)
   }
 
   {
@@ -1616,6 +1654,216 @@ console.log('ok — controller: a first board built only from names in the list'
 }
 console.log('ok — controller: what a connector gesture promises, and what it then does')
 {
+  const c = controller(), pane = c.root
+  const text = JSON.stringify({ version: 9, nextId: 5,
+    items: ['Start', '<b>Ship</b>\n%2\t' + 'x'.repeat(5000), '', 'Last'].map((text, i) =>
+      ({ id: i + 1, kind: 'note', text, x: i * 200, y: 0, w: 100, h: 100 })),
+    links: [{ from: 1, to: 2, label: '%1 <i>yes</i>' }, { from: 3, to: 1 }, { from: 3, to: 4 }] })
+  c.session.loadBoard(text, false)
+  const before = c.doc.editedBy.length
+  pane.selectOnly(0)
+  pane.markedIds = [1, 2]
+  pane.toggleLinking()
+  pane.beginSelectionActions()
+  pane.setPaletteQuery('connections')
+  pane.runPaletteChoice()
+  assert.equal(pane.paletteGroup, 'connections')
+  assert.equal(pane.paletteMatches.length, 2, 'only incident pairs')
+  const outgoing = pane.paletteMatches[0]
+  assert.ok(outgoing.literal && outgoing.name.length < 80, 'a bounded preview, never a translation key')
+  assert.match(outgoing.name, /^To <b>Ship<\/b> %2 x+ · %1 <i>yes<\/i>$/)
+  assert.equal(pane.paletteMatches[1].name, 'From Note #3')
+  pane.setPaletteQuery('last')
+  assert.equal(pane.paletteMatches.length, 0)
+  pane.setPaletteQuery(' YES ')
+  assert.equal(pane.paletteMatches.length, 1)
+  pane.runPaletteChoice()
+  assert.deepEqual({ ...pane.selectedLink }, { from: 1, to: 2, label: '%1 <i>yes</i>' })
+  assert.equal(pane.selectedIndex, -1)
+  assert.equal(pane.markedIds.length, 0)
+  assert.equal(pane.linkingFrom, -1)
+  assert.equal(c.store.statusTier(pane.statusState()), 'link')
+  pane.copySelection()
+  assert.deepEqual(c.exchange.copied, ['%1 <i>yes</i>'])
+  pane.move(1, 0, true)
+  pane.resizeSelected(1, 0)
+  pane.toggleLinking()
+  pane.unlinkSelected()
+  assert.equal(pane.linkingFrom, -1)
+  assert.equal(c.links.count, 3)
+  pane.failureText = 'still here'
+  pane.back()
+  assert.equal(pane.selectedIndex, 0)
+  assert.equal(pane.failureText, 'still here', 'escape leaves the connector before dismissing a failure')
+  pane.back()
+
+  pane.selectLink(1, 3)
+  pane.copySelection()
+  assert.equal(c.exchange.copied.length, 1, 'no clipboard write for an empty label')
+  pane.selectNext(1)
+  assert.equal(pane.selectedLink, null)
+  assert.equal(pane.selectedIndex, 1, 'Tab started on the previous item')
+  pane.selectOnly(-1)
+  pane.selectLink(1, 3)
+  pane.move(1, 0, false)
+  assert.equal(pane.selectedIndex, 3, 'with no previous item move from the actual source')
+  pane.selectLink(1, 2)
+  pane.pointerSelect(2, true)
+  assert.equal(pane.selectedLink, null, 'even an additive click leaves the connector')
+
+  pane.selectOnly(0)
+  c.session.damaged = true
+  pane.beginPalette()
+  pane.runCommand('Connections…')
+  pane.movePalette(-1)
+  pane.runPaletteChoice()
+  assert.equal(pane.selectedLink.from, 3)
+  pane.beginSelectionActions()
+  assert.ok(pane.paletteMatches.every(row => row.needs === 'link' && !pane.commandReady(row.needs)))
+  pane.runPaletteChoice()
+  pane.editSelected()
+  pane.reverseLink()
+  pane.removeLink()
+  pane.removeTargets()
+  assert.equal(pane.editingLink, false)
+  assert.equal(c.links.get(1).lfrom, 3)
+  assert.equal(c.links.count, 3)
+  assert.equal(c.doc.undoStack.length, 0)
+  assert.equal(c.doc.editedBy.length, before, 'inspection and refused edits never notify the other pane')
+  assert.equal(c.writes.length, 0)
+
+  c.session.damaged = false
+  pane.menuVisible = true
+  pane.beginSelectionActions()
+  pane.runPaletteChoice()
+  assert.equal(pane.menuVisible, false)
+  assert.equal(c.store.statusTier(pane.statusState()), 'linkEdit')
+  pane.commitLinkEdit('  go\r\nnow\t')
+  assert.equal(c.links.get(1).llabel, 'go now')
+  assert.equal(pane.selectedLink.label, 'go now')
+  assert.equal(c.doc.undoStack.length, 1)
+  c.complete()
+  pane.menuVisible = true
+  pane.beginLinkEdit()
+  assert.equal(pane.menuVisible, false, 'opening label edit closes the header menu')
+  pane.cancelLinkEdit()
+  pane.runCommand('Reverse connector')
+  assert.deepEqual({ ...pane.selectedLink }, { from: 1, to: 3, label: 'go now' })
+  assert.equal(c.doc.undoStack.length, 2)
+  c.complete()
+  pane.undo()
+  assert.equal(pane.selectedLink, null)
+  c.complete()
+  const edits = c.doc.editedBy.length
+  pane.selectLink(1, 3)
+  pane.editSelected()
+  pane.back()
+  assert.equal(pane.editingLink, false)
+  assert.equal(pane.selectedLink.label, 'go now')
+  pane.commitLinkEdit('late')
+  for (const draft of ['  go now  ', 'a'.repeat(65)]) {
+    pane.editSelected()
+    pane.commitLinkEdit(draft)
+  }
+  assert.equal(c.doc.editedBy.length, edits)
+  assert.equal(c.doc.undoStack.length, 1)
+  assert.equal(c.doc.redoStack.length, 1, 'cancelled, unchanged and over-limit drafts leave redo intact')
+  pane.redo()
+  c.complete()
+  pane.selectLink(3, 1)
+  pane.editSelected()
+  pane.commitLinkEdit(' \t ')
+  assert.equal(c.links.get(1).llabel, '')
+  c.complete()
+  pane.removeTargets()
+  assert.equal(c.links.count, 2)
+  assert.equal(c.items.count, 4)
+  assert.equal(c.doc.undoStack.length, 4)
+  assert.equal(pane.selectedLink, null)
+  c.complete()
+  pane.undo()
+  c.complete()
+  assert.deepEqual(c.store.linkRows(c.links)[1], { from: 1, to: 3 })
+  pane.selectOnly(1)
+  pane.toggleLinking()
+  pane.pointerSelect(0, false)
+  pane.toggleLinking()
+  c.complete()
+  assert.equal(c.links.get(0).llabel, '%1 <i>yes</i>', 'reversing with x carries the label too')
+  pane.markedIds = [1, 2]
+  pane.duplicateTargets()
+  assert.deepEqual(c.store.linkRows(c.links).slice(3), [{ from: 6, to: 5, label: '%1 <i>yes</i>' }])
+  c.complete()
+  for (const close of [() => pane.resetSelection(false), () => pane.closeView(),
+                        () => c.session.loadBoard(text, false)]) {
+    pane.selectLink(2, 1)
+    pane.beginLinkEdit()
+    close()
+    assert.equal(pane.editingLink, false)
+    assert.equal(pane.selectedLink, null)
+  }
+}
+console.log('ok — controller: selecting, editing and undoing one connector, including literal and read-only lists')
+{
+  const c = controller(), pane = c.root
+  const fixture = require('./hostile-fixtures').fixtures.find(f => f.name === 'max-links-labeled')
+  const full = fixture.text()
+  c.session.loadBoard(full, false)
+  while (c.doc.opening) c.session.fillMore()
+  pane.selectLink(1, 2)
+  pane.beginLinkEdit()
+  const previous = pane.selectedLink.label
+  pane.commitLinkEdit('é' + previous.slice(1))
+  assert.equal(pane.selectedLink.label, previous, 'a single byte over the aggregate limit')
+  assert.match(pane.statusText, /shorten a label/)
+  assert.equal(c.doc.undoStack.length, 0)
+  assert.equal(c.writes.length, 0)
+
+  const board = JSON.parse(full)
+  board.links.pop()
+  board.links[1].label = 'é' + board.links[1].label.slice(1)
+  c.session.loadBoard(JSON.stringify(board), false)
+  while (c.doc.opening) c.session.fillMore()
+  pane.markedIds = [1, 2]
+  pane.duplicateTargets()
+  assert.match(pane.statusText, /shorten a label/)
+  assert.equal(c.items.count, board.items.length)
+  assert.equal(c.links.count, board.links.length)
+  assert.equal(c.doc.undoStack.length, 0)
+  assert.equal(c.writes.length, 0, 'duplication checks the new labels before making the first copy')
+  pane.selectLink(1, 2)
+  pane.beginLinkEdit()
+  pane.commitLinkEdit(previous.slice(1))
+  c.complete()
+  for (let i = 0; i < 7; i++) { pane.reverseLink(); c.complete() }
+  const retained = () => [...c.doc.undoStack, ...c.doc.redoStack].reduce((n, step) => n + step.labelBytes, 0)
+  assert.equal(c.doc.undoStack.length, 6, 'bounded even for the graph with just 201 items')
+  assert.ok(retained() <= 8 * 1024 * 1024)
+  for (let i = 0; i < 4; i++) { pane.undo(); c.complete() }
+  assert.equal(c.doc.redoStack.length, 4)
+  assert.ok(retained() <= 8 * 1024 * 1024)
+}
+console.log('ok — controller: dense connector label limits, duplication and shared history budget')
+{
+  // All other items are neighbors. Account for model.get, expensive in Qt,
+  // both when the list opens and as each new key narrows it.
+  const c = controller(), S = c.store
+  const items = Array.from({ length: S.MAX_ITEMS }, (_, i) =>
+    ({ id: i + 1, kind: 'note', text: 'peer ' + i, x: 0, y: 0, w: 100, h: 100 }))
+  const links = items.slice(1).map(n => ({ from: 1, to: n.id, label: 'branch ' + n.id }))
+  c.session.loadBoard(JSON.stringify({ version: 9, nextId: items.length + 1, items, links }), false)
+  let reads = 0
+  const measured = model => ({ count: model.count, get(i) { reads++; return model.get(i) } })
+  const choices = S.connectionChoices(measured(c.items), measured(c.links), 1)
+  assert.equal(choices.length, 4999)
+  const opened = reads
+  assert.ok(reads <= c.items.count + c.links.count * 2, 'one index, one pass and at most one peer per row')
+  assert.equal(S.filterConnections(choices, 'BRANCH').length, 4999)
+  assert.equal(S.filterConnections(choices, 'branch 5000')[0].to, 5000)
+  assert.equal(reads, opened, 'typing needs no model access')
+}
+console.log('ok — controller: bounded list of 4,999 neighboring items')
+{
   // A subprocess answers whenever it answers. By then the person has started
   // something else, and the line they were not looking at is a failure they
   // never learn about — so a failure outranks the gesture and waits.
@@ -1969,6 +2217,33 @@ console.log('ok — controller: the canvas colour is a remembered setting, not p
   c.session.failedSave(said[0][1])
   assert.match(c.session.saveError, /^Board is larger than 32 MB, so it was not saved; shorten or remove a note — ctrl\+s to retry$/)
   assert.equal(c.items.get(0).itext, 'kept', 'and what is on screen stays')
+  // Less than one label's worth of room in the actual, pretty-printed file.
+  // A double quote costs two bytes after JSON escaping. As for an oversized
+  // note, the helper's refusal leaves the draft board intact for a retry.
+  const near = controller()
+  const items = Array.from({ length: 6 }, (_, i) =>
+    ({ id: i + 1, kind: 'note', text: '', x: 0, y: 0, w: 100, h: 100 }))
+  near.session.loadBoard(JSON.stringify({ version: 8, nextId: 7, items, links: [{ from: 1, to: 2 }] }), false)
+  const limit = near.store.MAX_BOARD_BYTES
+  const fill = '\u0001'.repeat(Math.floor((limit - Buffer.byteLength(near.doc.fileText()) - 90) / 6 / items.length))
+  assert.ok(fill.length <= near.store.MAX_NOTE_LENGTH)
+  for (let i = 0; i < items.length; i++) near.items.setProperty(i, 'itext', fill)
+  near.session.lastSavedText = near.doc.fileText()
+  assert.ok(Buffer.byteLength(near.session.lastSavedText) < limit)
+  near.root.selectLink(1, 2)
+  near.root.beginLinkEdit()
+  near.root.commitLinkEdit('"'.repeat(64))
+  assert.ok(Buffer.byteLength(near.writes.at(-1).text) > limit)
+  near.persistence.busy = false
+  near.session.failedSave(said[0][1])
+  assert.ok(near.session.saveError.includes('32 MB'))
+  assert.equal(near.root.selectedLink.label, '"'.repeat(64))
+  near.root.beginLinkEdit()
+  near.root.commitLinkEdit('ok')
+  assert.ok(Buffer.byteLength(near.writes.at(-1).text) < limit)
+  near.complete()
+  assert.equal(near.session.saveError, '')
+  assert.ok(near.session.lastSavedText.includes('"label": "ok"'))
   console.log('ok — controller: a board too large to read back is not written, and says so')
 }
 {
@@ -2236,7 +2511,7 @@ console.log('ok — controller: the canvas colour is a remembered setting, not p
   c.library.index = 0
   c.library.deleteCurrent()
   c.library.deleteCurrent()
-  const binned = c.libraryProcs.trashProc.pending.file
+  const binned = c.libraryProcs.trashProc.pendingEntry.file
   assert.deepEqual(tail(c.libraryProcs.trashProc, 7), ['/boards', 'work/b.json', '/trash', binned,
     '/versions/v1/work/b.json', '/versions/trash/' + binned, '/versions'])
   c = controller()
@@ -2268,4 +2543,248 @@ console.log('ok — controller: the canvas colour is a remembered setting, not p
   c.library.commitPrompt()
   assert.deepEqual(tail(c.libraryProcs.moveProc, 7), ['/boards', 'b.json', '/boards', 'plan.json', '', '', ''])
   console.log('ok — controller: a board\'s earlier versions are moved, binned, put back and destroyed with it')
+}
+{
+  // Security sweep regressions: fail-closed peek, conflict-copy intervening
+  // edits, reload clearing editIndex, and prototype-colliding picture names.
+  const disk = text => JSON.stringify({ version: 5, nextId: 2, items: [{ id: 1, kind: 'note', x: 0, y: 0, w: 180, h: 140, text }], links: [] })
+  // S-01 + red-team #1: helper failure on externalWrite or staleSave fails closed,
+  // retains the previous revision so retries never overwrite unseen changes, and
+  // keeps saving blocked across queued stale reconciliations.
+  {
+    const c = controller()
+    c.session.loadBoard(disk('mine'), false)
+    c.session.revision = 'rev-original'
+    c.items.setProperty(0, 'itext', 'mine, unsaved')
+    let reads = 0
+    c.session.readDisk = () => { reads++; return disk('theirs') }
+    c.session.diskCode = 3
+    c.session.externalWrite()
+    assert.equal(reads, 0, 'failed peek never falls back to reading')
+    assert.equal(c.items.get(0).itext, 'mine, unsaved', 'local edits stay intact')
+    assert.match(c.session.saveError, /local edits kept/)
+    c.root.save()
+    const write = c.writes[c.writes.length - 1]
+    assert.equal(write.expected, 'rev-original')
+    c.persistence.busy = false
+    c.session.staleSave(write.path, 'rev-external')
+    assert.equal(reads, 0, 'failed stale peek does not fall back either')
+    assert.equal(c.items.get(0).itext, 'mine, unsaved')
+    assert.equal(c.session.revision, 'rev-original', 'failed stale peek never adopts external revision')
+    c.root.save()
+    assert.equal(c.writes[c.writes.length - 1].expected, 'rev-original', 'retry still sends prior revision, not rev-external')
+  }
+  {
+    // Queued stale peek behind an ordinary peek keeps saving blocked until reconciliation ends.
+    const c = controller()
+    c.session.loadBoard(disk('start'), false)
+    c.session.revision = 'rev-original'
+    c.session.deferPeek = true
+    c.session.externalWrite()
+    assert.equal(c.session.diskPeek.running, true)
+    assert.equal(c.session.diskReading, false, 'ordinary watcher peek does not block edits')
+    c.items.setProperty(0, 'itext', 'local')
+    c.root.save()
+    const w1 = c.writes[c.writes.length - 1]
+    c.persistence.busy = false
+    c.session.staleSave(w1.path, 'rev-external')
+    assert.equal(c.session.diskReading, true, 'queued stale peek blocks saves immediately')
+    assert.equal(c.session.canEdit, false)
+    const countBefore = c.writes.length
+    c.root.save()
+    assert.equal(c.writes.length, countBefore, 'save refused while stale peek is queued')
+    c.session.finishPeek(0, disk('start'))
+    assert.equal(c.session.diskReading, true, 'stale peek is now active')
+    c.session.finishPeek(0, disk('external other'))
+    assert.equal(c.session.diskReading, false)
+    assert.equal(c.session.conflict, true, 'queued stale peek detects unseen external edit')
+    assert.equal(c.session.revision, 'rev-original')
+  }
+  // Red-team #2: missing board recreation preserves versions (freshCreate=false),
+  // while a 0-byte file never matches empty sentinels.
+  {
+    const c = controller()
+    c.session.loadBoard(disk('saved'), false)
+    c.session.loadBoard(c.doc.fileText(), false)
+    c.session.revision = 'rev-1'
+    assert.equal(c.session.loadedText, '', 'normal load has empty loadedText sentinel')
+    assert.equal(c.session.freshBoard, false)
+    c.items.setProperty(0, 'itext', 'edited after delete')
+    c.root.save()
+    const w = c.writes[c.writes.length - 1]
+    c.persistence.busy = false
+    c.session.diskText = ''
+    c.session.staleSave(w.path, '')
+    const retry = c.writes[c.writes.length - 1]
+    assert.equal(retry.expected, '', 'recreation expects nothing to have appeared meanwhile')
+    assert.equal(retry.freshCreate, false, 'recreating an open board never requests fresh version wipe')
+    assert.equal(c.session.conflict, false)
+
+    // A 0-byte truncated file on disk has a non-empty revision and must raise conflict.
+    const c2 = controller()
+    c2.session.loadBoard(disk('saved'), false)
+    c2.session.loadBoard(c2.doc.fileText(), false)
+    assert.equal(c2.session.loadedText, '')
+    c2.session.revision = 'rev-1'
+    c2.items.setProperty(0, 'itext', 'edited')
+    c2.root.save()
+    const w2 = c2.writes[c2.writes.length - 1]
+    c2.persistence.busy = false
+    c2.session.diskText = ''
+    c2.session.diskRevision = '0|42|2026-10-11 12:00:00'
+    c2.session.staleSave(w2.path, '0|42|2026-10-11 12:00:00')
+    assert.equal(c2.session.conflict, true, '0-byte file never matches empty loadedText sentinel')
+    assert.equal(c2.session.revision, 'rev-1')
+  }
+  // Red-team sign-off #1: stale reconciliation adopts the revision peek actually read, not the rejected commit's revision.
+  {
+    const c = controller()
+    c.session.loadBoard(disk('start'), false)
+    const baseline = c.doc.fileText()
+    c.session.loadBoard(baseline, false)
+    c.session.revision = 'rev-orig'
+    c.items.setProperty(0, 'itext', 'mine')
+    c.root.save()
+    const w = c.writes[c.writes.length - 1]
+    c.persistence.busy = false
+    c.session.diskText = baseline
+    c.session.diskRevision = 'rev-B'
+    c.session.staleSave(w.path, 'rev-A')
+    assert.equal(c.session.conflict, false)
+    assert.equal(c.session.revision, 'rev-B', 'adopted revision comes from peek descriptor, not rejected commit')
+    assert.equal(c.writes[c.writes.length - 1].expected, 'rev-B', 'retry commit targets rev-B, never stale rev-A')
+  }
+  // Red-team sign-off #2: restoring back to a previously saved board is never ignored against stale persistence.contents.
+  {
+    const c = controller()
+    c.session.loadBoard(disk('A'), false)
+    const textA = c.doc.fileText()
+    c.items.setProperty(0, 'itext', 'B')
+    const textB = c.doc.fileText()
+    c.root.save()
+    c.complete() // saved B; persistence.contents holds B
+    c.session.diskText = textA
+    c.session.diskRevision = 'rev-A'
+    c.session.externalWrite() // restored A on disk
+    assert.equal(c.items.get(0).itext, 'A')
+    c.session.diskText = textB
+    c.session.diskRevision = 'rev-B'
+    c.session.externalWrite() // restored B again without editing
+    assert.equal(c.items.get(0).itext, 'B', 'restoring back to B is not masked by old persistence.contents')
+  }
+  // Red-team sign-off #6: deleting the last item and hitting a failed stale peek can still be retried with ctrl+s.
+  {
+    const c = controller()
+    c.session.loadBoard(disk('only'), false)
+    c.session.revision = 'rev-1'
+    assert.equal(c.session.lastSavedCount, 1)
+    c.root.selectedIndex = 0
+    c.root.removeAt([0])
+    assert.equal(c.items.count, 0)
+    const w = c.writes[c.writes.length - 1]
+    c.persistence.busy = false
+    c.session.diskCode = 3
+    c.session.staleSave(w.path, 'rev-ext')
+    assert.match(c.session.saveError, /local edits kept/)
+    assert.equal(c.session.lastSavedCount, 1)
+    c.session.diskCode = null
+    const beforeRetry = c.writes.length
+    c.root.flushSave()
+    assert.equal(c.writes.length, beforeRetry + 1, 'ctrl+s retries deliberate empty-board save after failure')
+    assert.equal(JSON.parse(c.writes[c.writes.length - 1].text).items.length, 0)
+  }
+  // Red-team #3: async board switch during a pointer gesture settles the gesture and flushes accepted edits first.
+  {
+    const c = controller()
+    c.session.loadBoard(disk('one'), false)
+    c.root.addItem('note', 100, 0) // starts first save (2 items)
+    c.root.addItem('note', 200, 0) // 3rd item queued while first save is busy
+    c.root.beginPointerEdit()
+    c.items.setProperty(0, 'ix', 999)
+    c.complete() // first save completes while pointerOwner blocks follow-up write
+    assert.equal(c.writes.length, 1, 'pointer gesture held off follow-up save')
+    c.root.openBoard('b.json')
+    assert.equal(c.root.currentBoard, 'a.json', 'switch waits for accepted edits to flush')
+    assert.equal(c.doc.pointerOwner, null, 'pointer gesture was settled before flushing')
+    assert.equal(c.writes.length, 2, 'follow-up save flushed all accepted edits')
+    assert.equal(JSON.parse(c.writes[1].text).items.length, 3, 'all 3 accepted items persisted before switch')
+    assert.equal(JSON.parse(c.writes[1].text).items[0].x, 0, 'uncommitted drag reverted cleanly')
+    c.complete()
+    assert.equal(c.root.currentBoard, 'b.json', 'switch completes after flush succeeds')
+  }
+  // Red-team #5: stale reconciliation with disk === mine drains pendingBoard,
+  // and pendingRestore is cleared on conflict so it never replays on a later save.
+  {
+    const c = controller()
+    c.session.loadBoard(disk('one'), false)
+    c.session.revision = 'rev-1'
+    c.items.setProperty(0, 'itext', 'two')
+    c.root.save()
+    c.root.openBoard('b.json')
+    assert.ok(c.session.pendingBoard, 'switch waits on busy save')
+    const w = c.writes[c.writes.length - 1]
+    c.persistence.busy = false
+    c.session.diskText = c.doc.fileText()
+    c.session.staleSave(w.path, 'rev-already-landed')
+    assert.equal(c.session.pendingBoard, null, 'no-op stale reconciliation drains pendingBoard')
+    assert.equal(c.root.currentBoard, 'b.json', 'board switch completed instead of stranding canEdit')
+    c.session.loadBoard('', true)
+    assert.equal(c.session.canEdit, true)
+
+    const c2 = controller()
+    c2.session.loadBoard(disk('one'), false)
+    c2.session.revision = 'rev-1'
+    c2.items.setProperty(0, 'itext', 'two')
+    c2.root.save()
+    c2.session.restoreVersion('20261113-120000.json')
+    assert.equal(c2.session.pendingRestore, '20261113-120000.json')
+    const w2 = c2.writes[c2.writes.length - 1]
+    c2.persistence.busy = false
+    c2.session.diskText = disk('theirs')
+    c2.session.staleSave(w2.path, 'rev-external')
+    assert.equal(c2.session.conflict, true)
+    assert.equal(c2.session.pendingRestore, '', 'conflict cancels queued restore')
+    c2.root.conflictUseDisk()
+    c2.items.setProperty(0, 'itext', 'unrelated edit')
+    c2.root.save()
+    c2.complete()
+    assert.equal(c2.of(c2.doc).versionSwap.running, false, 'cancelled restore never replays on a later save')
+  }
+  // S-06: edits made while a conflict copy is publishing are never overwritten by disk.
+  {
+    const c = controller()
+    c.session.loadBoard(disk('start'), false)
+    c.items.setProperty(0, 'itext', 'copied version')
+    c.session.conflict = true
+    const captured = c.doc.fileText()
+    c.session.diskText = disk('disk version')
+    // User edits again before the copy publication completes.
+    c.items.setProperty(0, 'itext', 'newer local edit')
+    c.session.keptAsCopy('a-mine.json', captured, c.doc.currentBoard)
+    assert.equal(c.items.get(0).itext, 'newer local edit', 'intervening edits survive copy completion')
+    assert.equal(c.session.conflict, true, 'conflict stays raised rather than silently adopting disk')
+  }
+  // S-07: reload (resetSelection(false)) clears an active note editor index.
+  {
+    const c = controller()
+    c.session.loadBoard(disk('editing'), false)
+    c.root.selectedIndex = 0
+    c.root.editIndex = 0
+    c.root.resetSelection(false)
+    assert.equal(c.root.editIndex, -1, 'reload clears stale editIndex')
+  }
+  // S-10: valid picture names colliding with Object.prototype keys go through picture checks cleanly.
+  {
+    const c = controller()
+    const names = ['toString', 'constructor', 'hasOwnProperty']
+    for (const name of names)
+      assert.equal(c.root.pictureState(name), 'waiting', name + ' starts waiting, not inherited function')
+    c.runLater()
+    c.finishPictures(0, names.map(name => `${name}\tok\t12|34|t\n`).join(''))
+    for (const name of names) {
+      assert.equal(c.root.pictureState(name), '', name + ' clears once verified')
+      assert.equal(c.root.imagePath(name), 'file:///data/images/' + name)
+    }
+  }
+  console.log('ok — controller: fail-closed peek, conflict-copy edit guard, reload editor reset, prototype-safe pictures')
 }

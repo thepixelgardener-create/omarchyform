@@ -28,28 +28,10 @@ const cli = path.join(__dirname, '..', 'bin', 'omarchyform')
 const generated = path.join(__dirname, 'hostile', 'generated')
 
 // The longest a board may hold the shell up at once, in ms: the worst frame
-// while it opens, is drawn zoomed out, and opens again. A fixture listed in
-// KNOWN is a stall still there: its ceiling is about half as much again as
-// measured on 2026-10-17 (Qt 6.12, offscreen, software), so it cannot get
-// worse unnoticed, and fixing it means lowering or deleting it. The command
-// line's budget is wall time.
+// while it opens, is drawn zoomed out, and opens again.
+// Escaped strings and old histories now use the same ceiling as every
+// other board. The command line's budget is wall time.
 const BUDGET = { qml: 2000, cli: 2000, session: 2000 }
-// 20,000 connectors on screen at once took 2.5 to 3.8s until each head was
-// left for fill() to close (0.8 to 0.9s), and is held to the default now.
-const KNOWN = {
-  // jsonFits walks a text it cannot settle by counting: 1.3 to 2.5s at 32 MB.
-  'escaped-quotes': 4000, 'old-history': 4000
-}
-// The same for the session, from open to read again. Both are the jsonFits
-// walk the Board's KNOWN lists, paid once to open and once to read again:
-// escaped-quotes held it 1.42 to 1.77s and old-history 1.18 to 1.44 over seven
-// runs on 2026-10-19, too near the default to leave there. Reading them again
-// took 2.4 to 3.3s until acceptDisk stopped parsing the text a second time,
-// over both ceilings; tests/editing.js counts the parses as well, which holds
-// however fast the machine is.
-const KNOWN_SESSION = { 'escaped-quotes': 2700, 'old-history': 2200 }
-const budget = name => ({ qml: KNOWN[name] || BUDGET.qml, cli: BUDGET.cli,
-  session: KNOWN_SESSION[name] || BUDGET.session })
 // Goals rather than ceilings, on the machine docs/performance.md names under
 // its targets: the longest a board may hold the shell at once (the worst of
 // its frames and of the session's holds) and how long until it can be edited
@@ -63,7 +45,7 @@ const TARGET = { ordinary: { worst: 100, editable: 1000 }, limit: { worst: 500, 
 // Board's to time. So the session takes the boards of a megabyte or more.
 const SESSION_BYTES = 1024 * 1024
 const SESSION_FILES = ['LineField.qml', 'BoardPersistence.qml', 'BoardSession.qml', 'BoardExchange.qml',
-  'BoardStore.js', 'BoardFiles.sh', 'BoardFiles.py', 'BoardFileProcess.qml', 'BoardDocument.qml']
+  'BoardStore.js', 'BoardFiles.sh', 'BoardFiles.py', 'BoardFileProcess.qml', 'BoardProcess.qml', 'BoardDocument.qml']
 // A process still running after this has stalled for good, whatever its
 // budget: a sliced fill of the largest board takes under a minute.
 const KILL_MS = 300000 * scale
@@ -91,7 +73,7 @@ try {
   fs.writeFileSync(path.join(generated, 'manifest.json'), JSON.stringify(manifest))
 
   for (const f of manifest) {
-    const limit = budget(f.name)
+    const limit = BUDGET
     // The board, in a window.
     const started = Date.now()
     const qml = spawnSync(runner, ['-input', path.join(__dirname, 'hostile', 'tst_hostile.qml'),

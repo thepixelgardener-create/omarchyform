@@ -73,6 +73,44 @@ function until(c, spec, done, limit) {
 }
 const presses = []
 
+// A connector can be the selection without either endpoint being selected.
+{
+  const c = opened([note(1, 0, 0), note(2, 700, 360)])
+  c.press('Tab'); c.press('x'); c.press('Tab')
+  assert.equal(c.links.count, 0, 'choosing the destination only previews')
+  c.press('x')
+  assert.equal(c.links.count, 1)
+  assert.equal(c.root.selectedIndex, 1)
+  c.root.selectLink(1, 2)
+  c.press('i')
+  assert.ok(c.root.editingLink)
+  c.root.commitLinkEdit('yes')
+  for (const spec of ['x', 'shift+x', 'ctrl+l', 'shift+h']) c.press(spec)
+  assert.equal(c.root.linkingFrom, -1)
+  assert.equal(c.root.selectedIndex, -1)
+  assert.equal(c.root.selectedLink.label, 'yes')
+  assert.equal(c.links.count, 1)
+  c.press('Escape')
+  assert.equal(c.root.selectedIndex, 1)
+  c.press('x'); c.press('Backtab'); c.press('x')
+  assert.equal(c.links.get(0).lfrom, 2, 'the opposite direction reverses')
+  assert.equal(c.links.get(0).llabel, 'yes')
+  c.root.selectLink(2, 1)
+  c.press('Tab')
+  assert.equal(c.root.selectedIndex, 1, 'steps from the previous item')
+  c.press('x'); c.press('Backtab'); c.press('x')
+  assert.equal(c.links.count, 0, 'the same direction removes')
+  c.press('ctrl+z')
+  for (const spec of ['Backspace', 'Delete']) {
+    c.root.selectLink(2, 1)
+    c.press(spec)
+    assert.equal(c.links.count, 0)
+    assert.equal(c.items.count, 2)
+    c.press('ctrl+z')
+    assert.equal(c.links.get(0).llabel, 'yes')
+  }
+}
+
 // Note one at (0, 0); note two down and to the right at (700, 360).
 {
   const c = opened([note(1, 0, 0), note(2, 700, 360)])

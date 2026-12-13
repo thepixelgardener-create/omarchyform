@@ -33,6 +33,11 @@ ShellRoot {
     return found.join(",")
   }
   function version(name) { return test.texts(test.read(test.dir + "/versions/v1/plan.json/" + name)) }
+  function labeled(path) {
+    var file = JSON.parse(test.read(test.dir + "/" + path))
+    return file && file.version === 9 && file.links.length === 1 && file.links[0].from === 1
+           && file.links[0].to === 2 && file.links[0].label === "Schritt → zwei"
+  }
   function next(stage) { test.stage = stage; test.ticks = 0 }
 
   // What a document reads off the workspace, and no panes.
@@ -89,10 +94,12 @@ ShellRoot {
       } else if (test.stage === 2 && !test.doc.versionsLoading && test.ticks > 2) {
         test.check(test.doc.versions.length === 0, "a board never saved over has no earlier versions")
         test.addNote("second")
+        test.doc.links.append({ lfrom: 1, lto: 2, llabel: "Schritt → zwei" })
         test.doc.flushSave()
         test.next(3)
       } else if (test.stage === 3 && test.ticks > 6 && !test.doc.saving) {
         test.check(test.texts(test.read(test.dir + "/boards/plan.json")) === "first,second", "the edit is saved")
+        test.check(test.labeled("boards/plan.json"), "the saved edit includes its labeled connector")
         // Straight after, another save: within ten minutes nothing more is kept.
         test.addNote("third")
         test.doc.flushSave()
@@ -108,14 +115,17 @@ ShellRoot {
         test.next(6)
       } else if (test.stage === 6 && test.doc.items.count === 1 && test.doc.canEdit && !test.doc.saving) {
         test.check(test.onScreen() === "first", "going back puts that version on screen: " + test.onScreen())
+        test.check(test.doc.links.count === 0, "the older board had no connector")
         test.check(test.texts(test.read(test.dir + "/boards/plan.json")) === "first", "and in the board's file")
         test.check(test.texts(test.read(test.dir + "/backups/plan.json.bak")) === "first,second,third", "with what it replaced as the backup")
+        test.check(test.labeled("backups/plan.json.bak"), "the backup keeps the connector")
         test.check(test.doc.undoStack.length === 0, "read again as any change on disk is")
         test.doc.listVersions()
         test.next(7)
       } else if (test.stage === 7 && !test.doc.versionsLoading && test.ticks > 2) {
         test.check(test.doc.versions.length === 2, "the board as it was is kept as a version too: " + test.doc.versions.length)
         test.check(test.doc.versions[1].name === test.first, "newest first")
+        test.check(test.labeled("versions/v1/plan.json/" + test.doc.versions[0].name), "the version keeps the connector")
         test.check(test.version(test.doc.versions[0].name) === "first,second,third", "and it is what was there: " + test.version(test.doc.versions[0].name))
         // Typed and not yet written, then going back at once: what was typed
         // is written first, and is what is kept.
@@ -124,6 +134,9 @@ ShellRoot {
         test.next(8)
       } else if (test.stage === 8 && test.doc.items.count === 3 && test.doc.canEdit && !test.doc.saving && test.ticks > 6) {
         test.check(test.onScreen() === "first,second,third", "the version gone back to: " + test.onScreen())
+        test.check(test.labeled("boards/plan.json"), "restoring the version writes the connector back")
+        test.check(test.doc.links.count === 1 && test.doc.links.get(0).llabel === "Schritt → zwei",
+                   "the restored label is on screen again")
         test.check(test.texts(test.read(test.dir + "/backups/plan.json.bak")) === "first,typed just before",
                    "what was typed was written before the board was replaced")
         test.doc.listVersions()

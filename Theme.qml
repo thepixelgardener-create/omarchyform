@@ -83,16 +83,6 @@ Item {
     if (tint === "muted") return theme.muted
     return theme.foreground
   }
-  // The four roles as markup wants them. A QML colour prints its alpha first,
-  // which StyledText reads as red, so they go through hexColor on the way. One
-  // object for the whole board rather than one per item: a note asks for this
-  // on every repaint, and a board can hold thousands of them.
-  readonly property var markupColors: ({
-    foreground: Store.hexColor(theme.foreground),
-    accent: Store.hexColor(theme.accent),
-    urgent: Store.hexColor(theme.urgent),
-    muted: Store.hexColor(theme.muted)
-  })
 
   // The shell's surface weights, read once per theme change rather than once
   // for every item's fill.

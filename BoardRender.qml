@@ -91,7 +91,6 @@ ShellRoot {
       readonly property color muted: "#707880"
       readonly property bool isLight: false
       readonly property color dotColor: "#14CACCCC"
-      readonly property var markupColors: ({ foreground: "#CACCCC", accent: "#CACCCC", urgent: "#A55555", muted: "#707880" })
       readonly property string fontFamily: "monospace"
       readonly property int fontBody: 12
       readonly property int fontSubtitle: 13
@@ -118,7 +117,7 @@ ShellRoot {
     function tv(text) { return text }
     function pictureState(name) {
       if (!Store.imageIsValid(name) || render.job === null) return "missing"
-      var found = render.job.pictures[name]
+      var found = Object.prototype.hasOwnProperty.call(render.job.pictures, name) ? render.job.pictures[name] : null
       return typeof found === "string" ? found : "could not be checked"
     }
     ListModel { id: itemModel }

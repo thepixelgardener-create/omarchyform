@@ -14,13 +14,17 @@ function fixture() {
   const S = loadStore()
   const words = { t: (text, x, y, z) => S.translated(null, text, [x, y, z]), tv: text => text,
     tn: (one, other, count, x, y) => S.translatedCount(null, 'en', one, other, count, [x, y]) }
-  const a = { name: 'a', dataDir: '/a', imagesDir: '/a/images', fileCommand: (op, args) => [op, ...args], ...words },
-    b = { name: 'b', dataDir: '/b', ...words }
-  const root = { activePane: a, exchangePane: a }
+  const a = { name: 'a', dataDir: '/a', boardsDir: '/a/boards', imagesDir: '/a/images', versionsDir: '/a/versions',
+      fileCommand: (op, args) => [op, ...args], ...words },
+    b = { name: 'b', dataDir: '/b', boardsDir: '/b/boards', imagesDir: '/b/images', versionsDir: '/b/versions', ...words }
+  const root = { activePane: a, exchangePane: a, exchangeDocSerial: 0 }
   let busy = false
   const signals = [], staged = []
   const exchange = { root, dialogOpen: false, error: '', operation: '', firstNote: false,
-    exportNote: '', sharing: null, imageBudget: {},
+    exportNote: '', exportSeq: 0, snapshot: null, sharing: null, pendingLanded: [], discardQueue: [], discardDir: '',
+    imageBudget: {}, exportBudget: { running: false, command: null, forExport: 0, images: null, input: '' },
+    discardImages: { running: false, command: null }, publish: { running: false, command: null },
+    collect: { running: false, command: null, forExport: 0 }, collected: { text: '' },
     Store: loadStore(), Date, Qt: { callLater(f) { f() } },
     output: { path: '', setText(text) { staged.push({ path: this.path, text }) } },
     // What the helper's bounded read handed back, and the file it was asked for.
@@ -121,6 +125,24 @@ for (const operation of ['publish', 'copy', 'export']) {
 }
 {
   const c = fixture()
+  const raw = label => JSON.stringify({ version: 9, items: [{ id: 1 }, { id: 2 }],
+    links: [{ from: 1, to: 2, label, extra: { unknown: [1, 2] } }] })
+  for (const [invalid, reason] of [[{ nested: ['hidden'] }, 'That file is not a supported board'],
+    [' '.repeat(65), 'That board has a connector label longer than 64 characters']]) {
+    c.exchange.busy = true
+    c.exchange.importBytes.text = raw(invalid)
+    c.exited('reading', 0)
+    assert.equal(c.exchange.busy, false, 'a malformed label releases the exchange')
+    assert.deepEqual(c.signals.at(-1).args, [reason, 'board'])
+    assert.equal(c.staged.length, 0)
+  }
+  c.exchange.busy = true
+  c.exchange.importBytes.text = raw(' yes\n<ok> ')
+  c.exited('reading', 0)
+  assert.deepEqual(JSON.parse(c.staged[0].text).links, [{ from: 1, to: 2, label: 'yes <ok>' }])
+}
+{
+  const c = fixture()
   c.exchange.sharing = { at: 1, names: ['old.png'], base: 'board', landed: { 'old.png': 'new.png' },
     raw: JSON.stringify({ version: 5, items: [{ id: 1, kind: 'image', src: 'old.png' }], links: [] }) }
   c.exchange.nextSharedImage()
@@ -202,5 +224,126 @@ for (const [code, says] of [[9, /carries compressed text.*nothing was imported/]
   assert.equal(said.name, 'failed')
   assert.match(said.args[0], says, 'a board carrying the picture, exit ' + code)
   assert.equal(c.exchange.sharing, null, 'and nothing more of it is imported')
+}
+{
+  // S-03: canvas paste binds its own pane even while another pane owns an active file op.
+  const c = fixture()
+  const paneBReports = []
+  c.b.canEdit = true
+  c.b.currentBoard = 'b.json'
+  c.b.docSerial = 7
+  c.b.imagesDir = '/b/images'
+  c.b.fileCommand = (op, args) => [op, ...args]
+  c.b.stillShows = (board, shown) => board === c.b.currentBoard && shown === c.b.docSerial
+  c.b.report = (message, kind) => paneBReports.push({ message, kind })
+  c.exchange.clipboard = { running: false }
+  c.exchange.imageGrab = { running: false, command: [] }
+  c.exchange.grabbed = { text: '' }
+  c.exchange.paste(c.b)
+  assert.equal(c.exchange.pastePane, c.b, 'canvas paste targets the asking pane, not the file-op owner')
+  c.exited('imageGrab', 9)
+  assert.equal(paneBReports.length, 1, 'canvas paste failure routes to the asking pane')
+  assert.match(paneBReports[0].message, /compressed text/)
+  assert.equal(c.signals.length, 0, 'the other pane owning the file op receives no paste error')
+}
+{
+  // S-04: embedded image count cap, unreferenced-image skip, and cleanup on budget failure.
+  const c = fixture()
+  const tooMany = {}
+  for (let i = 0; i <= c.exchange.Store.MAX_BUNDLE_IMAGES; i++) tooMany[`p${i}.png`] = 'QUJD'
+  c.exchange.importBytes.text = JSON.stringify({ version: 5, items: [{ id: 1, kind: 'image', src: 'p0.png' }], links: [], images: tooMany })
+  c.exited('reading', 0)
+  assert.equal(c.exchange.sharing, null, 'over MAX_BUNDLE_IMAGES refused before unbundling')
+  assert.equal(c.signals.at(-1).name, 'failed')
+  assert.match(c.signals.at(-1).args[0], /cannot accept/)
+
+  const c2 = fixture()
+  c2.exchange.importBytes.text = JSON.stringify({
+    version: 5, items: [{ id: 1, kind: 'note', text: 'no images used' }], links: [],
+    images: { 'unused1.png': 'QUJD', 'unused2.png': 'QUJD' }
+  })
+  c2.exited('reading', 0)
+  assert.equal(c2.exchange.sharing, null, 'unreferenced embedded images are never unbundled')
+  assert.equal(c2.staged.length, 1, 'board still imports cleanly without landing unused images')
+
+  const c3 = fixture()
+  c3.exchange.sharing = { at: 1, names: ['old.png'], base: 'board', landed: { 'old.png': 'shared-1-0.png' },
+    landedFiles: ['shared-1-0.png'],
+    raw: { version: 5, items: [{ id: 1, kind: 'image', src: 'old.png' }], links: [] } }
+  c3.exited('imageBudget', 7)
+  assert.deepEqual(c3.exchange.discardImages.command, ['discardimages', '/a/images', 'shared-1-0.png'],
+    'aborted import cleans up images landed during that attempt')
+
+  // Red-team #6: landed images stay owned through staging/publish and are cleaned up on publish failure.
+  const c4 = fixture()
+  const many = Array.from({ length: 40 }, (_, i) => `shared-1-${i}.png`)
+  c4.exchange.sharing = { at: many.length, names: many, base: 'board',
+    landed: Object.fromEntries(many.map(n => [n, n])), landedFiles: many.slice(),
+    raw: { version: 5, items: many.map((n, i) => ({ id: i + 1, kind: 'image', src: n })), links: [] } }
+  c4.exited('imageBudget', 0)
+  assert.equal(c4.exchange.pendingLanded.length, 40, 'landed images retained after budget check')
+  assert.equal(c4.exchange.discardImages.running, false, 'nothing discarded while publish is pending')
+  c4.exited('publish', 1)
+  assert.equal(c4.exchange.pendingLanded.length, 0)
+  assert.deepEqual(c4.exchange.discardImages.command, ['discardimages', '/a/images', ...many],
+    'publish failure cleans up all 40 landed images')
+
+  // Red-team #7: publish passes versionsDir so stale versions under a reused name are cleared.
+  const c5 = fixture()
+  c5.exchange.operation = 'publish'
+  c5.exchange.baseName = 'reused'
+  c5.exchange.output.path = '/a/.import-1.json'
+  const savedMatch = source.match(/id: output\n[\s\S]*?onSaved: \{\n([\s\S]*?)^    }$/m)
+  vm.runInContext(`(function() {${savedMatch[1]}})`, vm.createContext(c5.exchange))()
+  assert.deepEqual(c5.exchange.publish.command, ['publish', '/a/boards', 'reused', '/a/.import-1.json', '/a/versions'])
+
+  // Red-team #8: editable export enforces MAX_BUNDLE_IMAGES and MAX_BOARD_BYTES before writing.
+  const c6 = fixture()
+  c6.exchange.busy = false
+  c6.b.boardLoaded = true
+  c6.b.currentBoard = 'many.json'
+  const items = Array.from({ length: c6.exchange.Store.MAX_BUNDLE_IMAGES + 1 }, (_, i) => ({
+    iid: i + 1, kind: 'image', ix: 0, iy: 0, iw: 100, ih: 100, itint: 'foreground', itext: '', ipinned: false, isrc: `pic-${i}.png`
+  }))
+  c6.b.items = { count: items.length, get: i => items[i] }
+  c6.b.links = { count: 0, get: () => null }
+  c6.b.nextId = items.length + 1
+  c6.b.fileCommand = c6.a.fileCommand
+  c6.exchange.omitPictures = false
+  c6.exchange.exportJson('/tmp/out.omarchyform.json')
+  assert.equal(c6.exchange.collect.running, false, 'over MAX_BUNDLE_IMAGES refused before bundleimages')
+  assert.equal(c6.signals.at(-1).name, 'failed')
+  assert.match(c6.signals.at(-1).args[0], /more than 128 pictures/)
+
+  const c7 = fixture()
+  c7.exchange.stageExport({ text: JSON.stringify({ version: 5, items: [], links: [] }) },
+    { 'huge.png': 'A'.repeat(c7.exchange.Store.MAX_BOARD_BYTES) })
+  assert.equal(c7.staged.length, 0, 'oversized serialized export is refused before writing')
+  assert.equal(c7.signals.at(-1).name, 'failed')
+  assert.match(c7.signals.at(-1).args[0], /too large to reimport/)
+
+  // Red-team sign-off #4: editable export runs aggregate per-item imagebudget before staging.
+  const c8 = fixture()
+  c8.exchange.busy = false
+  c8.b.boardLoaded = true
+  c8.b.currentBoard = 'repeated.json'
+  const repeated = Array.from({ length: 3 }, (_, i) => ({
+    iid: i + 1, kind: 'image', ix: 0, iy: 0, iw: 100, ih: 100, itint: 'foreground', itext: '', ipinned: false, isrc: 'big.png'
+  }))
+  c8.b.items = { count: repeated.length, get: i => repeated[i] }
+  c8.b.links = { count: 0, get: () => null }
+  c8.b.nextId = 4
+  c8.b.fileCommand = c8.a.fileCommand
+  c8.exchange.omitPictures = false
+  c8.exchange.exportJson('/tmp/repeated.omarchyform.json')
+  c8.exchange.collected.text = 'big.png\tQUJD\n'
+  c8.exited('collect', 0)
+  assert.equal(c8.exchange.exportBudget.running, true, 'export checks per-item aggregate image budget')
+  assert.equal(c8.exchange.exportBudget.input, 'big.png\nbig.png\nbig.png\n', 'repeated uses are all counted')
+  assert.equal(c8.staged.length, 0, 'nothing staged until exportBudget passes')
+  c8.exited('exportBudget', 7)
+  assert.equal(c8.staged.length, 0, 'over 40 MP export refused before writing')
+  assert.equal(c8.signals.at(-1).name, 'failed')
+  assert.match(c8.signals.at(-1).args[0], /40 megapixels/)
 }
 console.log('ok — exchange: every import stage and completion retains its originating pane')

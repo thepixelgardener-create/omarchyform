@@ -6,8 +6,26 @@ ShellRoot {
   id: test
   property string dir: Quickshell.env("OMARCHYFORM_TEST_DIR")
   property int failures: 0
+  property int rawFailures: 0
   function check(value, message) {
     if (!value) { console.error("FAIL: " + message); Qt.exit(1); throw new Error(message) }
+  }
+  BoardProcess {
+    id: rawRunner
+    command: [test.dir + "/missing-binary-for-test"]
+    onExited: function(code) {
+      if (test.rawFailures === 0) {
+        test.check(code === 127, "BoardProcess reports missing executable as 127")
+        test.check(!rawRunner.running, "BoardProcess clears running after failed start")
+        test.rawFailures++
+        rawRunner.command = ["/bin/true"]
+        rawRunner.running = true
+      } else {
+        test.check(code === 0, "BoardProcess recovers on retry")
+        console.log("PROCESSFAILURE_TESTS_PASSED")
+        Qt.quit()
+      }
+    }
   }
   BoardPersistence {
     id: writer
@@ -28,8 +46,7 @@ ShellRoot {
       reader.path = path
       reader.reload(); reader.waitForJob()
       test.check(reader.text() === contents, "retry writes its content")
-      console.log("PROCESSFAILURE_TESTS_PASSED")
-      Qt.quit()
+      rawRunner.running = true
     }
   }
   FileView { id: reader; blockLoading: true; blockAllReads: true; printErrors: false }
