@@ -274,6 +274,10 @@ Item {
       session.externalWrite()
     } else if (code === 8) session.ctl.flash(session.ctl.t("That version is no longer there"))
     else if (code === 5) session.ctl.flash(session.ctl.t("That version is %1, so the board is as it was", session.ctl.tv(Store.TOO_LARGE)))
+    else if (code === 9) {
+      session.ctl.flash(session.ctl.t("Board changed during restore and rollback failed; the competing version was preserved"))
+      session.externalWrite()
+    }
     else session.ctl.flash(session.ctl.t("Could not go back to that version; the board is as it was"))
   }
 

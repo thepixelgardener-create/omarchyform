@@ -3,6 +3,30 @@
 Notable changes, newest first. Board file versions are noted where they moved,
 since older boards are migrated on load rather than rejected.
 
+## 0.7.2 — 2026-12-15
+
+### Fixed
+
+- `BoardFiles.py` no longer falls back to non-atomic check-then-replace when a
+  filesystem lacks `renameat2(RENAME_EXCHANGE)` (or atomic no-clobber creation
+  via `renameat2(RENAME_NOREPLACE)` / `os.link`): saves and restores now fail
+  closed instead of risking silent clobbering of concurrent edits.
+- Temporary staged files are detached from cleanup before `RENAME_EXCHANGE` and
+  re-attached only after proving they hold our own file or after durably
+  preserving the evicted competing version (into `backups/*.conflict-*` via O(1)
+  move or verified bounded copy on `EXDEV`, or left detached on disk if backups
+  cannot be written). This preserves competing versions even on rollback
+  failure, a third concurrent writer, `EIO` during rollback `lstat`, or a
+  signal/interrupt right after the swap.
+- Added dedicated exit code `9` when rollback fails or is superseded while our
+  write or a third writer occupies the board path, so `BoardPersistence.qml`,
+  `BoardSession.qml`, and `bin/omarchyform` accurately report that the competing
+  version was preserved rather than claiming the disk file was untouched.
+- Hardened descriptor and cleanup handling in `BoardFiles.py` (`open_plain`,
+  `read_bounded`, `locked`, `temporary_file`, `move_new`) so `fstat`/`close`/
+  `unlink` errors never leak descriptors, mask real exceptions, or misreport an
+  already-published new board.
+
 ## 0.7.1 — 2026-12-15
 
 ### Fixed

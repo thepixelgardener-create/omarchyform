@@ -577,9 +577,12 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     assert race_backup.read_bytes() == b'untouched-bak', 'backup untouched when exchange detects race'
     assert sorted(p.name for p in race_versions.iterdir()) == ['20200101-000000.json']
 
-    # 10. Filesystems rejecting renameat2 flags (EINVAL, e.g. NFS/eCryptfs/FUSE)
-    #     fall back cleanly for both new boards (os.link) and existing boards.
+    # 10. Filesystems rejecting renameat2 flags (EINVAL, e.g. NFS/eCryptfs/FUSE):
+    #     new-board creation falls back only to kernel-atomic os.link (failing closed
+    #     if os.link is also unsupported), and existing-board replacement fails closed
+    #     rather than falling back to non-atomic check-then-replace.
     native_renameat2 = helper.renameat2
+    native_link = helper.os.link
     def einval_renameat2(src, dst, flags):
         raise OSError(errno.EINVAL, 'renameat2 unsupported fixture')
     helper.renameat2 = einval_renameat2
@@ -591,11 +594,29 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
         # Concurrent creation still collides atomically under os.link fallback.
         code, out, _ = run_in_process('commit', [fallback_board, fallback_backup, race_lock, '', boards, backups], b'collision')
         assert code == 7 and fallback_board.read_bytes() == b'v1-via-link'
-        # Updating an existing board also falls back cleanly when RENAME_EXCHANGE gives EINVAL.
-        code, out, _ = run_in_process('commit', [fallback_board, fallback_backup, race_lock, helper.revision(str(fallback_board)), boards, backups], b'v2-fallback')
-        assert code == 0 and fallback_board.read_bytes() == b'v2-fallback' and fallback_backup.read_bytes() == b'v1-via-link'
+        # Updating an existing board MUST fail closed when RENAME_EXCHANGE gives EINVAL.
+        failed_closed = False
+        try:
+            run_in_process('commit', [fallback_board, fallback_backup, race_lock, helper.revision(str(fallback_board)), boards, backups], b'must-not-replace')
+        except OSError as err:
+            failed_closed = err.errno == errno.EINVAL
+        assert failed_closed, 'existing-board commit must fail closed without RENAME_EXCHANGE'
+        assert fallback_board.read_bytes() == b'v1-via-link' and not fallback_backup.exists()
+        assert not list(boards.glob('.omarchyform-*')) and not list(backups.glob('.omarchyform-*'))
+        # New-board creation also fails closed if neither renameat2 nor os.link is supported.
+        def eopnotsupp_link(*args, **kwargs):
+            raise OSError(errno.EOPNOTSUPP, 'os.link unsupported fixture')
+        helper.os.link = eopnotsupp_link
+        fresh_no_link = boards / 'no-link.json'
+        link_failed_closed = False
+        try:
+            run_in_process('commit', [fresh_no_link, backups / 'no-link.bak', race_lock, '', boards, backups], b'nope')
+        except OSError as err:
+            link_failed_closed = err.errno == errno.EOPNOTSUPP
+        assert link_failed_closed and not fresh_no_link.exists()
     finally:
         helper.renameat2 = native_renameat2
+        helper.os.link = native_link
 
     # 11. snapshot releases the board lock before streaming bytes to stdout.
     snap_board = boards / 'snap-lock.json'
@@ -617,5 +638,190 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     finally:
         helper.sys.stdout = saved_stdout
     assert lock_free_during_stream[0] and buf.getvalue().endswith(b'\nsnapshot-payload')
+
+    # 12. Conflict after RENAME_EXCHANGE when rollback itself fails: the evicted
+    #     competing board is preserved in backups/*.conflict-* (never discarded)
+    #     and the helper fails closed with exit 9 (distinct from exit 1, because
+    #     our write remains installed at `board`).
+    rb_board = boards / 'rollback-fail.json'
+    rb_backup = backups / 'rollback-fail.bak'
+    rb_board.write_bytes(b'initial-rb')
+    rb_backup.write_bytes(b'keep-rb-bak')
+    exp = helper.revision(str(rb_board))
+    exchange_count = [0]
+    def fail_second_exchange(src, dst):
+        exchange_count[0] += 1
+        if exchange_count[0] == 1:
+            return native_exchange(src, dst)
+        raise OSError(errno.EIO, 'injected rollback failure')
+    helper.exchange_files = fail_second_exchange
+    try:
+        code, _, _ = run_in_process(
+            'commit',
+            [rb_board, rb_backup, race_lock, exp, boards, backups, race_versions, versions_root, 'always'],
+            b'our-write-rb',
+            on_after_check=lambda n: atomic_replace(rb_board, b'evicted-must-survive') if n == 1 else None,
+        )
+    finally:
+        helper.exchange_files = native_exchange
+    assert code == 9, f'rollback failure must fail closed with 9, got {code}'
+    assert rb_board.read_bytes() == b'our-write-rb'
+    assert rb_backup.read_bytes() == b'keep-rb-bak'
+    conflicts = sorted(backups.glob('rollback-fail.bak.conflict-*'))
+    assert len(conflicts) == 1 and conflicts[0].read_bytes() == b'evicted-must-survive'
+    assert not list(boards.glob('.omarchyform-*'))
+
+    # 13. When rollback fails AND backups/ is unwritable, the evicted competing
+    #     board stays detached on disk rather than being unlinked by temp cleanup.
+    ro_backups = root / 'ro-backups'
+    ro_backups.mkdir(mode=0o700)
+    ro_board = boards / 'rollback-ro.json'
+    ro_backup = ro_backups / 'rollback-ro.bak'
+    ro_board.write_bytes(b'initial-ro')
+    exp = helper.revision(str(ro_board))
+    exchange_count = [0]
+    def fail_rollback_and_freeze_backups(src, dst):
+        exchange_count[0] += 1
+        if exchange_count[0] == 1:
+            native_exchange(src, dst)
+            os.chmod(ro_backups, 0o500)
+            return
+        raise OSError(errno.EIO, 'injected rollback failure')
+    helper.exchange_files = fail_rollback_and_freeze_backups
+    try:
+        code, _, _ = run_in_process(
+            'commit',
+            [ro_board, ro_backup, race_lock, exp, boards, ro_backups],
+            b'our-write-ro',
+            on_after_check=lambda n: atomic_replace(ro_board, b'detached-evicted-bytes') if n == 1 else None,
+        )
+    finally:
+        helper.exchange_files = native_exchange
+        os.chmod(ro_backups, 0o700)
+    assert code == 9, f'rollback failure with ro backups must fail closed with 9, got {code}'
+    assert ro_board.read_bytes() == b'our-write-ro'
+    detached = list(boards.glob('.omarchyform-*'))
+    assert len(detached) == 1 and detached[0].read_bytes() == b'detached-evicted-bytes'
+    detached[0].unlink()
+
+    # 14. Conflict after RENAME_EXCHANGE when a third writer already replaced
+    #     `board` before rollback: third writer stays at `board`, second writer's
+    #     evicted edit is preserved in backups/*.conflict-*, exits 7 with 3rd rev.
+    w3_board = boards / 'third-writer.json'
+    w3_backup = backups / 'third-writer.bak'
+    w3_board.write_bytes(b'v1')
+    w3_backup.write_bytes(b'v0-bak')
+    exp = helper.revision(str(w3_board))
+    w3_step = [0]
+    def third_writer_after_first_exchange(src, dst):
+        w3_step[0] += 1
+        native_exchange(src, dst)
+        if w3_step[0] == 1:
+            atomic_replace(w3_board, b'third-writer-edit')
+    helper.exchange_files = third_writer_after_first_exchange
+    try:
+        code, out, _ = run_in_process(
+            'commit',
+            [w3_board, w3_backup, race_lock, exp, boards, backups],
+            b'our-write-w3',
+            on_after_check=lambda n: atomic_replace(w3_board, b'second-writer-edit') if n == 1 else None,
+        )
+    finally:
+        helper.exchange_files = native_exchange
+    assert code == 7 and out == helper.revision(str(w3_board))
+    assert w3_board.read_bytes() == b'third-writer-edit'
+    assert w3_backup.read_bytes() == b'v0-bak'
+    w3_conflicts = sorted(backups.glob('third-writer.bak.conflict-*'))
+    assert len(w3_conflicts) == 1 and w3_conflicts[0].read_bytes() == b'second-writer-edit'
+
+    # 15. Third writer replaces `board` in the nanosecond right BEFORE the
+    #     rollback RENAME_EXCHANGE: rollback restores 2nd writer to `board` and
+    #     preserves 3rd writer (which landed in `staged`) in backups/*.conflict-*.
+    rb3_board = boards / 'rollback-third.json'
+    rb3_backup = backups / 'rollback-third.bak'
+    rb3_board.write_bytes(b'v1')
+    rb3_backup.write_bytes(b'v0-bak')
+    exp = helper.revision(str(rb3_board))
+    rb3_step = [0]
+    def third_writer_before_rollback_exchange(src, dst):
+        rb3_step[0] += 1
+        if rb3_step[0] == 2:
+            atomic_replace(rb3_board, b'third-writer-during-rollback')
+        native_exchange(src, dst)
+    helper.exchange_files = third_writer_before_rollback_exchange
+    try:
+        code, out, _ = run_in_process(
+            'commit',
+            [rb3_board, rb3_backup, race_lock, exp, boards, backups],
+            b'our-write-rb3',
+            on_after_check=lambda n: atomic_replace(rb3_board, b'second-writer-restored') if n == 1 else None,
+        )
+    finally:
+        helper.exchange_files = native_exchange
+    assert code == 7 and out == helper.revision(str(rb3_board))
+    assert rb3_board.read_bytes() == b'second-writer-restored'
+    assert rb3_backup.read_bytes() == b'v0-bak'
+    rb3_conflicts = sorted(backups.glob('rollback-third.bak.conflict-*'))
+    assert len(rb3_conflicts) == 1 and rb3_conflicts[0].read_bytes() == b'third-writer-during-rollback'
+
+    # 16. EIO on lstat(board) inside rollback_exchange fails closed with exit 9
+    #     (never exit 7 with empty revision) and preserves the evicted board.
+    eio_board = boards / 'rollback-eio.json'
+    eio_backup = backups / 'rollback-eio.bak'
+    eio_board.write_bytes(b'initial-eio')
+    exp = helper.revision(str(eio_board))
+    native_lstat = helper.os.lstat
+    swapped_eio = [False]
+    def exchange_then_mark(src, dst):
+        native_exchange(src, dst)
+        swapped_eio[0] = True
+    def eio_on_board_lstat(path, *args, **kwargs):
+        if swapped_eio[0] and str(path) == str(eio_board):
+            raise OSError(errno.EIO, 'injected lstat EIO')
+        return native_lstat(path, *args, **kwargs)
+    helper.exchange_files = exchange_then_mark
+    helper.os.lstat = eio_on_board_lstat
+    try:
+        code, out, _ = run_in_process(
+            'commit',
+            [eio_board, eio_backup, race_lock, exp, boards, backups],
+            b'our-write-eio',
+            on_after_check=lambda n: atomic_replace(eio_board, b'evicted-on-eio') if n == 1 else None,
+        )
+    finally:
+        helper.exchange_files = native_exchange
+        helper.os.lstat = native_lstat
+    assert code == 9 and out == '', f'lstat EIO must exit 9 with empty stdout, got {code} {out!r}'
+    assert eio_board.read_bytes() == b'our-write-eio'
+    eio_conflicts = sorted(backups.glob('rollback-eio.bak.conflict-*'))
+    assert len(eio_conflicts) == 1 and eio_conflicts[0].read_bytes() == b'evicted-on-eio'
+
+    # 17. KeyboardInterrupt arriving right after exchange_files swaps does NOT
+    #     let temporary-file cleanup unlink the evicted competing board.
+    ki_board = boards / 'interrupt-after-swap.json'
+    ki_backup = backups / 'interrupt-after-swap.bak'
+    ki_board.write_bytes(b'initial-ki')
+    exp = helper.revision(str(ki_board))
+    def interrupt_after_swap(src, dst):
+        native_exchange(src, dst)
+        raise KeyboardInterrupt()
+    helper.exchange_files = interrupt_after_swap
+    interrupted = False
+    try:
+        run_in_process(
+            'commit',
+            [ki_board, ki_backup, race_lock, exp, boards, backups],
+            b'our-write-ki',
+            on_after_check=lambda n: atomic_replace(ki_board, b'evicted-must-survive-sigint') if n == 1 else None,
+        )
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        helper.exchange_files = native_exchange
+    assert interrupted, 'KeyboardInterrupt should propagate'
+    assert ki_board.read_bytes() == b'our-write-ki'
+    ki_detached = list(boards.glob('.omarchyform-*'))
+    assert len(ki_detached) == 1 and ki_detached[0].read_bytes() == b'evicted-must-survive-sigint'
+    ki_detached[0].unlink()
 
 print('ok — private filesystem transport: titles absent from argv/environment, no children, commit/backup/conflict/collision semantics')

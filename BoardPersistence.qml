@@ -106,6 +106,7 @@ Item {
       if (code === 3) { persistence.fail(persistence.t("Board path goes through a symlink; not saved")); return }
       // Larger than a board is opened at: written, it could not be read back.
       if (code === 5) { persistence.fail(persistence.t("Board is %1, so it was not saved; shorten or remove a note", persistence.t(Store.TOO_LARGE))); return }
+      if (code === 9) { persistence.fail(persistence.t("Board changed during save and rollback failed; the competing version was preserved")); return }
       if (code !== 0) { persistence.fail(persistence.t("Could not replace the board; the version on disk is untouched")); return }
       persistence.busy = false
       persistence.completed(persistence.target, persistence.contents, committed.text)

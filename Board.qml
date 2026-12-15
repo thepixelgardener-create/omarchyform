@@ -1559,6 +1559,7 @@ FocusScope {
       model: status.hints
       HintButton {
         required property var modelData
+        readonly property bool shown: true
         objectName: "hint-" + modelData[1]
         glyph: Store.HINT_GLYPHS[modelData[1]] || ""
         key: modelData[0]
