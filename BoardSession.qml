@@ -83,6 +83,9 @@ Item {
   // accidental-empty guard.
   property bool emptyAllowed: false
   property bool forceNextSave: false
+  // Incremented when a save starts or finishes so a watcher peek begun before
+  // that save never mistakes pre-save bytes for an external edit.
+  property int saveSerial: 0
   // When the oldest edit not yet written was made, or 0 when there is none.
   property real waitingSince: 0
   readonly property bool diskReading: diskRead.running || (diskPeek.running && diskPeek.stale) || diskPeek.againStale !== ""
@@ -186,7 +189,8 @@ Item {
                      session.ctl.boardsDir, session.ctl.backupsDir,
                      session.ctl.lockPathFor(session.ctl.currentBoard),
                      session.forceNextSave ? "-" : session.revision,
-                     session.ctl.versionsPathFor(session.ctl.currentBoard), session.ctl.versionsDir, false,
+                     session.ctl.versionsPathFor(session.ctl.currentBoard), session.ctl.versionsDir,
+                     session.forceNextSave,
                      session.freshBoard && !session.forceNextSave && session.revision === "")
     session.forceNextSave = false
   }
@@ -289,6 +293,7 @@ Item {
   }
 
   function savedBoard(path, text, revision) {
+    session.saveSerial += 1
     session.revision = revision
     if (session.resolving === "replace") session.clearConflict()
     session.resolving = ""
@@ -502,8 +507,15 @@ Item {
     property string board: ""
     property string localText: ""
     property bool resolve: false
+    property int retries: 0
     stdout: StdioCollector { id: diskContents; waitForEnd: true }
     onExited: function (code) {
+      if (code === 7 && diskRead.retries < 2 && diskRead.board === session.ctl.currentBoard) {
+        diskRead.retries += 1
+        diskRead.running = true
+        return
+      }
+      diskRead.retries = 0
       // 5: the helper found it larger than a board may be, and read none of it.
       if (code === 5) session.diskReadFailed(diskRead.board, session.ctl.t("The disk version is %1", session.ctl.tv(Store.TOO_LARGE)))
       else if (code !== 0) session.diskReadFailed(diskRead.board)
@@ -629,29 +641,33 @@ Item {
   // each other in silence: the shell keeps its own copy in memory and the next
   // keystroke saves it over whatever arrived.
   //
-  // Every read goes through the helper's bounded open_plain descriptor (peek):
-  // never a separate stat followed by an unbounded blocking FileView read on
-  // the shell's thread. A helper failure fails closed and preserves local edits.
+  // Every watcher and stale-save read goes through the helper's bounded
+  // open_plain descriptor (peek): never a separate stat followed by an
+  // unbounded blocking FileView read on the shell's thread. Initial load still
+  // uses check + FileView (documented in docs/security-review.md). A helper
+  // failure fails closed and preserves local edits.
   function externalWrite() {
     if (session.opening) { session.changedWhileOpening = true; return }
     if (!session.boardLoaded || session.pendingBoard !== null || session.conflict) return
     session.peekDisk(false, "")
   }
 
-  function peekDisk(stale, path) {
+  function peekDisk(stale, path, retrying) {
     if (diskPeek.running) {
       if (stale) diskPeek.againStale = path
       else diskPeek.again = true
       return
     }
+    if (retrying !== true) diskPeek.retries = 0
     diskPeek.board = session.ctl.currentBoard
     diskPeek.stale = stale === true
     diskPeek.path = path || ""
+    diskPeek.peekSaveSerial = session.saveSerial
     diskPeek.command = session.ctl.fileCommand("peek", [session.ctl.boardPath, session.ctl.boardsDir])
     diskPeek.running = true
   }
 
-  function diskPeeked(board, stale, path, code, payload) {
+  function diskPeeked(board, stale, path, code, payload, serial) {
     var peekRevision = ""
     var raw = ""
     if (code === 0 && payload !== "") {
@@ -684,7 +700,12 @@ Item {
       return
     }
     if (board !== session.ctl.currentBoard) return
+    if (session.opening) { session.changedWhileOpening = true; return }
     if (!session.boardLoaded || session.pendingBoard !== null || session.conflict) return
+    if (serial !== undefined && serial !== session.saveSerial) {
+      diskPeek.again = true
+      return
+    }
     if (code === 5) {
       session.raiseConflict(session.largeOnDisk())
       return
@@ -722,14 +743,22 @@ Item {
     property string board: ""
     property bool stale: false
     property string path: ""
+    property int peekSaveSerial: 0
+    property int retries: 0
     property bool again: false
     property string againStale: ""
     stdout: StdioCollector { id: diskPeekBytes; waitForEnd: true }
     onExited: function (code) {
-      var b = diskPeek.board, s = diskPeek.stale, p = diskPeek.path
+      var b = diskPeek.board, s = diskPeek.stale, p = diskPeek.path, ser = diskPeek.peekSaveSerial
       diskPeek.stale = false
       diskPeek.path = ""
-      session.diskPeeked(b, s, p, code, diskPeekBytes.text)
+      if (code === 7 && diskPeek.retries < 2 && b === session.ctl.currentBoard) {
+        diskPeek.retries += 1
+        session.peekDisk(s, p, true)
+        return
+      }
+      diskPeek.retries = 0
+      session.diskPeeked(b, s, p, code, diskPeekBytes.text, ser)
       if (diskPeek.againStale !== "") {
         const nextPath = diskPeek.againStale
         diskPeek.againStale = ""
@@ -792,8 +821,10 @@ Item {
       // The board changed while this one was being checked: check the new one.
       if (pathCheck.checking !== session.wantedPath) { session.checkPath(); return }
       if (code === 0) {
-        session.revision = checkedRevision.text
+        const alreadyLoaded = session.boardLoaded
+        if (!alreadyLoaded) session.revision = checkedRevision.text
         session.checkedPath = pathCheck.checking
+        if (alreadyLoaded) session.externalWrite()
       }
       else if (!session.boardLoaded) {
         if (code === 5) session.refuseLarge()

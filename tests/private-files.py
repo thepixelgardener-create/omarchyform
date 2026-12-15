@@ -352,4 +352,270 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
         assert not (imgs / name).exists(), f'{name} removed even past 32 args'
     assert outside_img.read_bytes() == b'keep' and (imgs / 'sym.png').is_symlink()
 
+    # Concurrent external edits during backup/version copies must never be
+    # silently overwritten: replace_board re-verifies the path before replacing
+    # it and aborts with 7 (or 3 if replaced by a non-regular file), leaving
+    # the newer board, previous backup and versions untouched.
+    race_board = boards / 'race.json'
+    race_backup = backups / 'race.bak'
+    race_lock = root / 'race.lock'
+    race_versions = versions_root / 'v1' / 'race.json'
+
+    def run_in_process(op, op_args, body=b'', on_copy=None, on_after_check=None):
+        native_bounded = helper.bounded
+        native_ensure = helper.ensure_unchanged
+        copy_calls = [0]
+        ensure_calls = [0]
+        def hooked_bounded(src, sink):
+            native_bounded(src, sink)
+            copy_calls[0] += 1
+            if on_copy is not None:
+                on_copy(copy_calls[0])
+        def hooked_ensure(target, info):
+            native_ensure(target, info)
+            ensure_calls[0] += 1
+            if on_after_check is not None:
+                on_after_check(ensure_calls[0])
+        captured = io.StringIO()
+        captured_bytes = io.BytesIO()
+        captured.buffer = captured_bytes
+        saved_stdout = helper.sys.stdout
+        helper.bounded = hooked_bounded
+        helper.ensure_unchanged = hooked_ensure
+        helper.sys.stdout = captured
+        code = 0
+        try:
+            helper.run(op, [str(a) for a in op_args], io.BytesIO(body))
+        except SystemExit as stop:
+            code = stop.code
+        finally:
+            helper.bounded = native_bounded
+            helper.ensure_unchanged = native_ensure
+            helper.sys.stdout = saved_stdout
+        return code, captured.getvalue(), captured_bytes.getvalue()
+
+    def atomic_replace(target, payload):
+        tmp = target.parent / '.external-edit'
+        tmp.write_bytes(payload)
+        os.replace(tmp, target)
+
+    # 1. Atomic external replace during backup copy (matching expected AND expected='-').
+    for expected_mode in ('match', '-'):
+        race_board.write_bytes(b'initial')
+        race_backup.write_bytes(b'older-backup')
+        if race_versions.exists():
+            for child in list(race_versions.iterdir()):
+                child.unlink()
+        else:
+            race_versions.mkdir(parents=True, mode=0o700)
+        (race_versions / '20200101-000000.json').write_bytes(b'ancient')
+        exp = helper.revision(str(race_board)) if expected_mode == 'match' else '-'
+        code, out, _ = run_in_process(
+            'commit',
+            [race_board, race_backup, race_lock, exp, boards, backups, race_versions, versions_root, 'always'],
+            b'stale-save',
+            on_copy=lambda n: atomic_replace(race_board, b'newer-external-edit') if n == 1 else None,
+        )
+        assert code == 7, (expected_mode, code, out)
+        assert out == helper.revision(str(race_board)), 'aborted commit prints the newer revision'
+        assert race_board.read_bytes() == b'newer-external-edit', 'external edit preserved'
+        assert race_backup.read_bytes() == b'older-backup', 'previous backup untouched on abort'
+        assert sorted(p.name for p in race_versions.iterdir()) == ['20200101-000000.json'], 'versions untouched on abort'
+        assert not list(boards.glob('.omarchyform-*')) and not list(backups.glob('.omarchyform-*'))
+        assert_lock_free(race_lock)
+
+    # 2. In-place external edit during version copy (second bounded copy).
+    race_board.write_bytes(b'before-inplace')
+    race_backup.write_bytes(b'keep-bak')
+    exp = helper.revision(str(race_board))
+    def inplace_edit(n):
+        if n == 2:
+            with race_board.open('wb') as handle:
+                handle.write(b'edited-in-place-during-version-copy')
+    code, out, _ = run_in_process(
+        'commit',
+        [race_board, race_backup, race_lock, exp, boards, backups, race_versions, versions_root, 'always'],
+        b'stale-save',
+        on_copy=inplace_edit,
+    )
+    assert code == 7 and out == helper.revision(str(race_board))
+    assert race_board.read_bytes() == b'edited-in-place-during-version-copy'
+    assert race_backup.read_bytes() == b'keep-bak'
+    assert sorted(p.name for p in race_versions.iterdir()) == ['20200101-000000.json']
+
+    # 3. External swap to FIFO or symlink during backup copy fails closed with 3.
+    for swap_kind in ('fifo', 'symlink'):
+        race_board.write_bytes(b'before-swap')
+        race_backup.write_bytes(b'keep-bak')
+        exp = helper.revision(str(race_board))
+        def swap_board(n, kind=swap_kind):
+            if n == 1:
+                race_board.unlink()
+                if kind == 'fifo':
+                    os.mkfifo(race_board)
+                else:
+                    race_board.symlink_to(board)
+        code, _, _ = run_in_process(
+            'commit',
+            [race_board, race_backup, race_lock, exp, boards, backups, race_versions, versions_root, 'always'],
+            b'stale-save',
+            on_copy=swap_board,
+        )
+        assert code == 3, (swap_kind, code)
+        assert race_backup.read_bytes() == b'keep-bak'
+        assert sorted(p.name for p in race_versions.iterdir()) == ['20200101-000000.json']
+        race_board.unlink()
+
+    # 4. External deletion during backup copy aborts with 7 and empty revision.
+    race_board.write_bytes(b'before-delete')
+    race_backup.write_bytes(b'keep-bak')
+    exp = helper.revision(str(race_board))
+    code, out, _ = run_in_process(
+        'commit',
+        [race_board, race_backup, race_lock, exp, boards, backups, race_versions, versions_root, 'always'],
+        b'stale-save',
+        on_copy=lambda n: race_board.unlink() if n == 1 else None,
+    )
+    assert code == 7 and out == ''
+    assert not race_board.exists() and race_backup.read_bytes() == b'keep-bak'
+    assert sorted(p.name for p in race_versions.iterdir()) == ['20200101-000000.json']
+
+    # 5. External creation of a fresh board right before move_new (RENAME_NOREPLACE)
+    # aborts with 7 and preserves both the created file and stale versions folder.
+    fresh_board = boards / 'fresh-race.json'
+    fresh_backup = backups / 'fresh-race.bak'
+    fresh_versions = versions_root / 'v1' / 'fresh-race.json'
+    fresh_versions.mkdir(parents=True, mode=0o700)
+    (fresh_versions / '20200101-000000.json').write_bytes(b'must-stay')
+    code, out, _ = run_in_process(
+        'commit',
+        [fresh_board, fresh_backup, race_lock, '', boards, backups, fresh_versions, versions_root, 'fresh'],
+        b'new-board',
+        on_after_check=lambda n: fresh_board.write_bytes(b'created-concurrently') if n == 1 else None,
+    )
+    assert code == 7 and out == helper.revision(str(fresh_board))
+    assert fresh_board.read_bytes() == b'created-concurrently'
+    assert (fresh_versions / '20200101-000000.json').read_bytes() == b'must-stay'
+
+    # 6. restore aborts with 7 when another tool edits the board during its backup copy.
+    race_board.write_bytes(b'before-restore')
+    race_backup.write_bytes(b'keep-bak')
+    exp = helper.revision(str(race_board))
+    # First bounded copy in restore stages the chosen version; second copies the backup.
+    code, out, _ = run_in_process(
+        'restore',
+        [race_board, race_versions, '20200101-000000.json', race_backup, race_lock, exp, boards, backups, versions_root],
+        on_copy=lambda n: atomic_replace(race_board, b'concurrent-during-restore') if n == 2 else None,
+    )
+    assert code == 7 and out == helper.revision(str(race_board))
+    assert race_board.read_bytes() == b'concurrent-during-restore'
+    assert race_backup.read_bytes() == b'keep-bak'
+    assert sorted(p.name for p in race_versions.iterdir()) == ['20200101-000000.json']
+
+    # 7. peek aborts with 7 if the file is modified in-place mid-read,
+    #    but succeeds with untorn bytes if atomically replaced (only ctime bumps).
+    race_board.write_bytes(b'before-peek')
+    def mutate_during_peek(n):
+        if n == 1:
+            with race_board.open('wb') as handle:
+                handle.write(b'mutated-mid-peek-read')
+    code, _, raw_out = run_in_process('peek', [race_board, boards], on_copy=mutate_during_peek)
+    assert code == 7 and raw_out == b''
+
+    race_board.write_bytes(b'untorn-original')
+    expected_peek_rev = helper.revision(str(race_board)).encode('utf-8')
+    code, _, raw_out = run_in_process(
+        'peek', [race_board, boards],
+        on_copy=lambda n: atomic_replace(race_board, b'replaced-while-peeking') if n == 1 else None,
+    )
+    assert code == 0 and raw_out == expected_peek_rev + b'\nuntorn-original'
+
+    # 8. Post-replace external edit during version publication must NEVER be
+    #    returned as our commit's revision (otherwise the next save overwrites it).
+    race_board.write_bytes(b'base-v1')
+    race_backup.write_bytes(b'base-bak')
+    exp = helper.revision(str(race_board))
+    native_exchange = helper.exchange_files
+    post_replace_done = [False]
+    def edit_after_exchange(src, dst):
+        native_exchange(src, dst)
+        if not post_replace_done[0] and dst == str(race_board):
+            post_replace_done[0] = True
+            atomic_replace(race_board, b'external-right-after-replace')
+    helper.exchange_files = edit_after_exchange
+    try:
+        code, out, _ = run_in_process(
+            'commit',
+            [race_board, race_backup, race_lock, exp, boards, backups, race_versions, versions_root, 'always'],
+            b'our-commit-body',
+        )
+    finally:
+        helper.exchange_files = native_exchange
+    assert code == 0 and post_replace_done[0]
+    external_rev = helper.revision(str(race_board))
+    assert out != external_rev, 'commit must return staged revision, never a subsequent external edit'
+    # Next commit using the returned revision therefore detects the external edit as stale (7).
+    stale_next = run('commit', [race_board, race_backup, race_lock, out, boards, backups], b'must-not-clobber')
+    assert stale_next.returncode == 7 and race_board.read_bytes() == b'external-right-after-replace'
+
+    # 9. External edit landing in the final window AFTER ensure_unchanged and
+    #    BEFORE RENAME_EXCHANGE is detected on the evicted file and swapped back.
+    race_board.write_bytes(b'pre-exchange')
+    race_backup.write_bytes(b'untouched-bak')
+    for child in list(race_versions.iterdir()):
+        child.unlink()
+    (race_versions / '20200101-000000.json').write_bytes(b'v0')
+    exp = helper.revision(str(race_board))
+    code, out, _ = run_in_process(
+        'commit',
+        [race_board, race_backup, race_lock, exp, boards, backups, race_versions, versions_root, 'always'],
+        b'loses-exchange-race',
+        on_after_check=lambda n: atomic_replace(race_board, b'won-last-nanosecond') if n == 1 else None,
+    )
+    assert code == 7 and out == helper.revision(str(race_board))
+    assert race_board.read_bytes() == b'won-last-nanosecond', 'RENAME_EXCHANGE swapped the newer edit back'
+    assert race_backup.read_bytes() == b'untouched-bak', 'backup untouched when exchange detects race'
+    assert sorted(p.name for p in race_versions.iterdir()) == ['20200101-000000.json']
+
+    # 10. Filesystems rejecting renameat2 flags (EINVAL, e.g. NFS/eCryptfs/FUSE)
+    #     fall back cleanly for both new boards (os.link) and existing boards.
+    native_renameat2 = helper.renameat2
+    def einval_renameat2(src, dst, flags):
+        raise OSError(errno.EINVAL, 'renameat2 unsupported fixture')
+    helper.renameat2 = einval_renameat2
+    try:
+        fallback_board = boards / 'fallback.json'
+        fallback_backup = backups / 'fallback.bak'
+        code, out, _ = run_in_process('commit', [fallback_board, fallback_backup, race_lock, '', boards, backups], b'v1-via-link')
+        assert code == 0 and fallback_board.read_bytes() == b'v1-via-link' and out == helper.revision(str(fallback_board))
+        # Concurrent creation still collides atomically under os.link fallback.
+        code, out, _ = run_in_process('commit', [fallback_board, fallback_backup, race_lock, '', boards, backups], b'collision')
+        assert code == 7 and fallback_board.read_bytes() == b'v1-via-link'
+        # Updating an existing board also falls back cleanly when RENAME_EXCHANGE gives EINVAL.
+        code, out, _ = run_in_process('commit', [fallback_board, fallback_backup, race_lock, helper.revision(str(fallback_board)), boards, backups], b'v2-fallback')
+        assert code == 0 and fallback_board.read_bytes() == b'v2-fallback' and fallback_backup.read_bytes() == b'v1-via-link'
+    finally:
+        helper.renameat2 = native_renameat2
+
+    # 11. snapshot releases the board lock before streaming bytes to stdout.
+    snap_board = boards / 'snap-lock.json'
+    snap_lock = root / 'snap-lock.lock'
+    snap_board.write_bytes(b'snapshot-payload')
+    lock_free_during_stream = [False]
+    class LockCheckBuffer(io.BytesIO):
+        def write(self, data):
+            assert_lock_free(snap_lock)
+            lock_free_during_stream[0] = True
+            return super().write(data)
+    saved_stdout = helper.sys.stdout
+    buf = LockCheckBuffer()
+    wrapper = io.StringIO()
+    wrapper.buffer = buf
+    helper.sys.stdout = wrapper
+    try:
+        helper.run('snapshot', [str(snap_board), str(snap_lock), str(boards)], io.BytesIO(b''))
+    finally:
+        helper.sys.stdout = saved_stdout
+    assert lock_free_during_stream[0] and buf.getvalue().endswith(b'\nsnapshot-payload')
+
 print('ok — private filesystem transport: titles absent from argv/environment, no children, commit/backup/conflict/collision semantics')

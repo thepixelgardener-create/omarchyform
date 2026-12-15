@@ -50,7 +50,7 @@ function makeDocument(workspace, board, Store) {
     // The conflict state the QML declares, mirrored here: an undeclared
     // property reads as undefined, which is not what a string property does.
     conflict: false, resolving: '', createWhenLoaded: false, freshBoard: false, emptyAllowed: false,
-    revision: '', forceNextSave: false, waitingSince: 0,
+    revision: '', forceNextSave: false, saveSerial: 0, waitingSince: 0,
     filling: null, openedShare: 0, changedWhileOpening: false,
     versions: [], pendingRestore: '', restoredTo: '' }
   Object.defineProperty(session, 'opening', { get: () => session.filling !== null })
@@ -106,7 +106,7 @@ function makeDocument(workspace, board, Store) {
     }
   }
   const diskPeek = { running: false, board: '', stale: false, path: '',
-    again: false, againStale: '', command: null }
+    peekSaveSerial: 0, retries: 0, again: false, againStale: '', command: null }
   const diskPeekBytes = { text: '' }
   let forcedDiskReading = false
   Object.defineProperty(session, 'diskReading', {

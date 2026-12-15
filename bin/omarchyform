@@ -81,7 +81,7 @@ function die(message, detail) {
 }
 
 function answer(value) {
-  process.stdout.write(JSON.stringify(value, null, 2) + "\n")
+  fs.writeSync(1, JSON.stringify(value, null, 2) + "\n")
 }
 
 // Every failure is meant to be refused by name before it can throw. One that
@@ -222,16 +222,23 @@ function writeBoard(board, file, expected, dryRun = false, fresh = false) {
   const target = path.resolve(file)
   // What this replaces is kept as an earlier version when the last one kept
   // is ten minutes old or more, as it is when the board saves itself.
-  // The versions are confined to the library's versions folder, as the
-  // shell's are: none of the folders on the way may be a link.
+  // Library writes confine board, backup and version paths to their library
+  // roots, just as the shell does: none of the folders on the way may be a link.
   const versions = aside(target, "versions")
+  const boardRoot = versions ? path.join(LIBRARY, "boards") : ""
+  const backupRoot = versions ? path.join(LIBRARY, "backups") : ""
   const versionsRoot = versions ? path.join(LIBRARY, "versions") : ""
-  if (versionsRoot) fs.mkdirSync(versionsRoot, { recursive: true, mode: 0o700 })
+  for (const dir of [boardRoot, backupRoot, versionsRoot])
+    if (dir) fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const effectiveExpected = expected === undefined ? "-" : expected
   const written = helper("commit",
-    [target, aside(target, "backup"), aside(target, "lock"), expected === undefined ? "-" : expected,
-     "", "", versions, versionsRoot, fresh ? "fresh" : "spaced"], text)
+    [target, aside(target, "backup"), aside(target, "lock"), effectiveExpected,
+     boardRoot, backupRoot, versions, versionsRoot, fresh ? "fresh" : "spaced"], text)
   if (written.status === 7)
-    die(file + " changed since it was read", "another writer got there first; read it again, or pass --force")
+    die(effectiveExpected === "" ? file + " already exists" : file + " changed since it was read",
+      effectiveExpected === "" ? "pass --force to replace it"
+        : effectiveExpected === "-" ? "another writer changed it during the write; try again"
+        : "another writer got there first; read it again, or pass --force")
   if (written.status === 5)
     die(file + " would be " + S.TOO_LARGE, "the board opens no larger than that; nothing was written")
   if (written.status !== 0)
@@ -537,11 +544,16 @@ function verbApply(args) {
   })
 
   // Writing back to the board it came from expects that board to still be the
-  // version it was read from. Writing somewhere else is a new file's business.
-  const expected = path.resolve(out) === path.resolve(file) && !opts.has("--force")
-    ? board.revision : "-"
+  // version it was read from. Writing to another path refuses to overwrite an
+  // existing file unless --force is given, and never lets the output's backup
+  // clobber the input file.
+  const sameFile = path.resolve(out) === path.resolve(file)
+  if (!sameFile && path.resolve(aside(out, "backup")) === path.resolve(file))
+    die("apply: --out backup would overwrite the input file", out)
+  const force = opts.has("--force")
+  const expected = force ? "-" : (sameFile ? board.revision : "")
   const dryRun = opts.has("--dry-run")
-  const bytes = writeBoard(board, out, expected, dryRun)
+  const bytes = writeBoard(board, out, expected, dryRun, !sameFile && !force)
   answer({ ok: true, file: dryRun ? file : out, ...(dryRun ? { dryRun } : { bytes }),
     applied: results, items: board.items.count, links: board.links.count })
 }

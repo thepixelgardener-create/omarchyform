@@ -355,6 +355,75 @@ ones copy the whole file into backups; the link and at-cap cases pass there
 too. `tst_timeout.qml` made its slow save from a FIFO backup, the very wait
 this removes, and now holds the lock for a quarter of a second instead.
 
+## Marketplace review of 0.7.0 — 2026-12-15
+
+The verification review of `a4d4c2d`
+([omacom/omarchy-plugin-marketplace#18192](https://github.com/omacom/omarchy-plugin-marketplace/issues/18192#issuecomment-7712689265))
+found that `replace_board` (`BoardFiles.py:305–324`), after checking the opened
+board and copying its backup and earlier version, called `os.replace(staged,
+board)` without verifying that the path still pointed to the same board. An
+external tool (which does not hold Omarchyform's private lock) writing a newer
+edit during those copies could be silently overwritten, with neither backup nor
+earlier versions containing the newer edit.
+
+Auditing the full class across `BoardFiles.py`, `BoardSession.qml`, and
+`bin/omarchyform` surfaced related post-copy, revision, and replacement races.
+Now (v0.7.1):
+
+- `replace_board` captures `committed_revision` from `staged` *before*
+  replacement (never re-stating `board` after replacement/version publishing,
+  which could acknowledge an external edit as ours).
+- Backup (`staged_backup`) and earlier version (`staged_version`) copies are
+  staged into private temporary files written directly through their `mkstemp`
+  descriptors (`temporary_file`, never closed and reopened by pathname) without
+  mutating `backup` or `versions/` yet.
+- Before replacement, `ensure_unchanged` verifies `board` via `os.lstat`
+  (`S_ISREG` + `(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`), and
+  `check_backup_target` rejects directory/symlink/non-regular backup targets.
+- Existing boards are replaced via `renameat2(RENAME_EXCHANGE)`: the kernel
+  atomically swaps `staged` and `board`, placing whatever occupied `board` at
+  the exact swap instant into `staged`. If that evicted file does not match
+  `info`'s identity (`(st_dev, st_ino, st_size, st_mtime_ns)`) or is
+  non-regular, `replace_board` swaps it back (when our `staged_info` still
+  occupies `board`), leaves `backup` and `versions/` untouched, and aborts with
+  exit `7` (printing the evicted revision) or exit `3` (non-regular). On
+  filesystems rejecting `RENAME_EXCHANGE` (`EINVAL`/`ENOSYS`/`EOPNOTSUPP`), it
+  falls back to `ensure_unchanged` + `os.replace`.
+- New boards (`info is None`) use `move_new` (`renameat2(RENAME_NOREPLACE)`,
+  falling back to atomic `os.link` + `os.unlink` on filesystems rejecting
+  `renameat2` flags) so concurrent creation fails atomically with exit `7`/`3`
+  without deleting stale versions.
+- `snapshot` releases the board lock before streaming stdout and verifies
+  `same_stat(stat_plain(board), info)` under lock; `peek`, `restore`, and
+  `read_bounded` verify `same_content_stat` (`(st_size, st_mtime_ns)`) on the
+  open descriptor to reject torn in-place writes without false-failing on
+  atomic replacements that only bump `st_ctime_ns`.
+- Cross-filesystem `move` (`EXDEV`) atomically parks `old` in a private sibling
+  directory on its source filesystem before copying so concurrent edits at `old`
+  are never deleted.
+- In `BoardSession.qml`, **Replace the version on disk** now passes
+  `keepAlways = true` so the replaced disk version is recorded in Earlier
+  versions before the next autosave overwrites `.bak`; renaming an open board
+  keeps its existing revision and triggers `externalWrite()` instead of blindly
+  adopting disk's revision; watcher peeks stamp `saveSerial` to avoid pre-save
+  false conflicts/reloads, defer cleanly when `opening`, and retry up to twice
+  on transient exit `7`.
+- In `bin/omarchyform`, `apply --out` requires `--force` to overwrite an
+  existing file, rejects input/backup collisions, confines library writes to the
+  library's `boards/` and `backups/` roots, and writes JSON synchronously
+  before exiting.
+
+Fixtures. `tests/private-files.py` deterministically tests mid-copy atomic
+replace (matching `expected` and `expected='-'`), mid-version in-place edit,
+FIFO/symlink swap, deletion, concurrent creation at `move_new`, post-replace
+external edit during version publish, last-instant edit swapped back by
+`RENAME_EXCHANGE`, `EINVAL` fallbacks for `RENAME_NOREPLACE` and
+`RENAME_EXCHANGE`, lock-free `snapshot` streaming, `restore` concurrent edit,
+and `peek` in-place vs atomic-replace behavior. `tests/controller.js` covers
+`replaceDisk` `keepAlways`, transient peek exit `7` retry, pre-save peek
+re-check, and peek-while-opening deferral. `tests/cli.js` covers `apply --out`
+overwrite refusal and backup collision refusal.
+
 ## Manual release checklist
 
 - [ ] Trace every changed process call through to the final executable. List

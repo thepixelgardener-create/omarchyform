@@ -3,6 +3,36 @@
 Notable changes, newest first. Board file versions are noted where they moved,
 since older boards are migrated on load rather than rejected.
 
+## 0.7.1 — 2026-12-15
+
+### Fixed
+
+- Saving or going back to an earlier version now stages its backup and version
+  copies first, verifies the board path before replacing it, and swaps existing
+  boards atomically with `renameat2(RENAME_EXCHANGE)` (falling back on
+  filesystems without it) while creating new boards with
+  `renameat2(RENAME_NOREPLACE)` / `os.link`. An external edit during the copies
+  or at the swap point aborts with exit `7` (printing the newer revision) and
+  leaves the newer board, previous backup, and earlier versions untouched; a
+  non-regular swap fails closed with exit `3`. The committed revision is now
+  captured from the staged file before replacement so a later external edit can
+  never be acknowledged as ours.
+- **Replace the version on disk** now always keeps the replaced disk version in
+  **Earlier versions** (ignoring the 10-minute gap), so the next autosave
+  cannot lose it.
+- Renaming an open board no longer silently adopts a newer disk revision
+  without reading it; watcher peeks that start before a save or finish while a
+  board is still opening re-check cleanly; and transient exit `7` answers on
+  `peek` / `snapshot` retry automatically.
+- `snapshot` releases the board lock before streaming stdout; `peek`, `restore`,
+  and `read` verify their open descriptors against in-place torn reads; temp
+  files are written through their `mkstemp` descriptors without reopening by
+  path; and cross-filesystem moves park the source on its original filesystem
+  before copying so concurrent replacements are never deleted.
+- `omarchyform apply --out` now refuses to overwrite an existing file without
+  `--force`, rejects input/backup path collisions, confines library writes to
+  the library roots, and writes JSON answers synchronously before exiting.
+
 ## 0.7.0 — 2026-12-13
 
 ### Added
