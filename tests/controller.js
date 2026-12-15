@@ -2786,5 +2786,52 @@ console.log('ok — controller: the canvas colour is a remembered setting, not p
       assert.equal(c.root.imagePath(name), 'file:///data/images/' + name)
     }
   }
+  // 0.7.1 audit regressions: replaceDisk keeps a version, transient peek 7 retries,
+  // pre-save watcher peek re-peeks instead of false conflict, peek while opening defers.
+  {
+    const c = controller()
+    c.session.loadBoard(disk('baseline'), false)
+    c.items.setProperty(0, 'itext', 'local')
+    c.session.raiseConflict()
+    c.session.replaceDisk()
+    assert.equal(c.writes[c.writes.length - 1].keepAlways, true, 'replaceDisk always keeps replaced disk version')
+  }
+  {
+    const c = controller()
+    c.session.loadBoard(disk('one'), false)
+    c.session.deferPeek = true
+    c.session.externalWrite()
+    assert.equal(c.session.diskPeek.running, true)
+    c.session.finishPeek(7)
+    assert.equal(c.session.saveError, '', 'transient exit 7 retries without saveError')
+    assert.equal(c.session.diskPeek.running, true, 'retry peek started automatically')
+    c.session.finishPeek(0, c.doc.fileText(), 'rev-ok')
+    assert.equal(c.session.saveError, '', 'subsequent clean peek succeeds')
+  }
+  {
+    const c = controller()
+    const v1 = disk('v1')
+    c.session.loadBoard(v1, false)
+    c.session.deferPeek = true
+    c.session.externalWrite()
+    assert.equal(c.session.diskPeek.running, true)
+    c.items.setProperty(0, 'itext', 'v2')
+    c.root.save(true)
+    c.complete()
+    // The peek that started before the save now returns v1; it must re-peek instead of reloading v1.
+    c.session.finishPeek(0, v1, 'rev-old')
+    assert.equal(c.items.get(0).itext, 'v2', 'pre-save peek never reloads older bytes')
+    assert.equal(c.session.conflict, false, 'nor raises a false conflict')
+    assert.equal(c.session.diskPeek.running, true, 'a fresh peek was queued instead')
+  }
+  {
+    const c = controller()
+    c.session.loadBoard(disk('base'), false)
+    c.session.filling = { serial: c.doc.loadSerial, raw: '', data: null, rows: [], at: 0 }
+    c.session.boardLoaded = false
+    c.session.changedWhileOpening = false
+    c.session.diskPeeked(c.doc.currentBoard, false, '', 0, 'rev-new\n' + disk('updated'))
+    assert.equal(c.session.changedWhileOpening, true, 'peek finishing while opening is deferred, never dropped')
+  }
   console.log('ok — controller: fail-closed peek, conflict-copy edit guard, reload editor reset, prototype-safe pictures')
 }

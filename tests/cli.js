@@ -894,6 +894,27 @@ try {
     assert.equal(emptyColor.out.ok, false)
     console.log('ok — command line: empty option values are refused rather than falling back')
   }
+  {
+    // apply --out refuses overwriting an existing file without --force, and rejects backup/input collision.
+    const src = path.join(dir, 'apply-src.json')
+    const existing = path.join(dir, 'apply-existing.json')
+    assert.equal(run('new', src, '--note', 'from-src').status, 0)
+    assert.equal(run('new', existing, '--note', 'keep-me').status, 0)
+    const beforeExisting = fs.readFileSync(existing, 'utf8')
+    const refusedOut = pipe('[]', 'apply', src, '-', '--out', existing)
+    assert.equal(refusedOut.status, 1, 'apply --out refuses existing target without --force')
+    assert.equal(refusedOut.out.ok, false)
+    assert.match(refusedOut.out.error, /already exists/)
+    assert.equal(fs.readFileSync(existing, 'utf8'), beforeExisting, 'existing target untouched')
+    const forcedOut = pipe('[]', 'apply', src, '-', '--out', existing, '--force')
+    assert.equal(forcedOut.status, 0, 'apply --out --force replaces existing target')
+    const backupSrc = path.join(dir, 'collide.json.bak')
+    assert.equal(run('new', backupSrc, '--note', 'input-is-bak').status, 0)
+    const refusedCollide = pipe('[]', 'apply', backupSrc, '-', '--out', path.join(dir, 'collide.json'), '--force')
+    assert.equal(refusedCollide.status, 1, 'apply --out refuses when its backup path would overwrite the input file')
+    assert.equal(refusedCollide.out.ok, false)
+    console.log('ok — command line: apply --out requires --force for existing files and guards backup collisions')
+  }
 } finally {
   fs.rmSync(dir, { recursive: true, force: true })
 }
