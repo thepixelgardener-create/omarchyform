@@ -25,4 +25,10 @@ process.stdout.write(output)
 if (result.error) console.error(result.error.message)
 const unexpected = unexpectedWarnings(output)
 if (unexpected.length) console.error(`\n${unexpected.length} warning${unexpected.length === 1 ? '' : 's'} nobody expected (tests/qt-warnings.js lists the ones that are):\n` + unexpected.join('\n'))
-process.exit(result.status === 0 && !result.error && !unexpected.length && !/TypeError|ReferenceError|Binding loop/.test(output) ? 0 : 1)
+const ok = result.status === 0 && !result.error && !unexpected.length && !/TypeError|ReferenceError|Binding loop/.test(output)
+if (!ok) {
+  const details = output.split('\n').filter(line => /^(FAIL!|Totals:|BFAIL|XPASS)/.test(line) || /TypeError|ReferenceError|Binding loop/.test(line))
+  console.error(`\ntests/ui.js failed (status=${result.status}, signal=${result.signal}):`)
+  if (details.length) console.error(details.join('\n'))
+}
+process.exitCode = ok ? 0 : 1
