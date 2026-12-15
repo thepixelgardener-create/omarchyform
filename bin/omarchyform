@@ -241,6 +241,8 @@ function writeBoard(board, file, expected, dryRun = false, fresh = false) {
         : "another writer got there first; read it again, or pass --force")
   if (written.status === 5)
     die(file + " would be " + S.TOO_LARGE, "the board opens no larger than that; nothing was written")
+  if (written.status === 9)
+    die(file + " changed during write and rollback failed", "the competing version was preserved; check backups before retrying")
   if (written.status !== 0)
     die("cannot write " + file, (written.stderr || "").trim() || "exit " + written.status)
   return bytes

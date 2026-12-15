@@ -85,6 +85,8 @@
   "Back": "Zurück",
   "Background": "Hintergrund",
   "Board %1": "Board %1",
+  "Board changed during restore and rollback failed; the competing version was preserved": "Board wurde beim Wiederherstellen geändert und das Zurückrollen schlug fehl; die konkurrierende Fassung wurde gesichert",
+  "Board changed during save and rollback failed; the competing version was preserved": "Board wurde beim Speichern geändert und das Zurückrollen schlug fehl; die konkurrierende Fassung wurde gesichert",
   "Board changed on disk to something %1 · ctrl+s to choose which version to keep": "Board wurde auf der Festplatte zu etwas %1 geändert · Strg+S, um die zu behaltende Fassung zu wählen",
   "Board changed on disk · ctrl+s to choose which version to keep": "Board wurde auf der Festplatte geändert · Strg+S, um die zu behaltende Fassung zu wählen",
   "Board changed on disk; reloaded": "Board wurde auf der Festplatte geändert; neu geladen",

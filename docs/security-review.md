@@ -1305,3 +1305,32 @@ clipboard probe), Quickshell 0.3.2 (`0.3.2.r7.g2b4501a-18`), Hyprland 0.57.2:
 - Manual live desktop observations still open beyond synthetic/isolated suites:
   interactive `xdg-desktop-portal` `FileDialog` cancel/URL flow, real IME
   composition, Orca/AT-SPI readout, and independent usability sessions.
+
+### 0.7.2 follow-up — 2026-12-15
+
+Addressed the marketplace follow-up on `0.7.1` (`be05dc3`) and an independent
+adversarial audit of `BoardFiles.py` / QML / CLI rollback semantics:
+
+- Removed both non-atomic `os.replace` fallbacks in `replace_board`: existing
+  boards require atomic `renameat2(RENAME_EXCHANGE)` and new boards require
+  atomic `renameat2(RENAME_NOREPLACE)` or `os.link`; filesystems without them
+  fail closed rather than risking check-then-replace overwrites.
+- Detached `staged` from temporary-file cleanup (`set_keep(True)`) *before*
+  `exchange_files`, re-attaching only when `exchange_files` itself raised
+  `OSError` (no swap occurred), when the swap succeeded cleanly, when rollback
+  verified `staged` holds our own `staged_info`, or after `preserve_evicted`
+  durably saved the evicted competing version to `backups/*.conflict-*` (via
+  O(1) `move_new` or verified bounded copy on `EXDEV`). Unwritable backups or
+  `KeyboardInterrupt` after swap leave `staged` detached on disk rather than
+  discarding it.
+- Separated `FileNotFoundError` from `OSError` (such as `EIO`) in
+  `rollback_exchange` and added dedicated exit code `9` (handled by
+  `BoardPersistence.qml`, `BoardSession.qml`, and `bin/omarchyform`) so failed
+  or superseded rollbacks never claim the disk board is untouched and never
+  emit exit `7` with an empty revision.
+- Hardened descriptor cleanup in `open_plain`/`read_bounded`/`locked`,
+  `temporary_file` cleanup error handling, and post-`os.link` source cleanup in
+  `move_new`.
+- Residual POSIX limit documented explicitly: an uncooperative writer holding
+  an open write descriptor to an exchanged inode can continue writing to it
+  after `same_identity` succeeds (cannot be prevented without mandatory locks).
