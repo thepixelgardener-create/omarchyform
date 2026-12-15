@@ -3,7 +3,7 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const { spawnSync } = require('child_process')
-for (const scenario of ['processfailure', 'persistence', 'session', 'timeout', 'exchange', 'imagebudget', 'clipboard', 'fieldpaste', 'legacy', 'ids', 'opening', 'versions', 'language']) {
+for (const scenario of ['processfailure', 'persistence', 'library', 'session', 'timeout', 'exchange', 'imagebudget', 'clipboard', 'fieldpaste', 'legacy', 'ids', 'opening', 'versions', 'language']) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omarchyform-persistence-'))
   try {
     fs.writeFileSync(path.join(dir, 'blocked.json'), 'original')
@@ -136,6 +136,37 @@ for (const scenario of ['processfailure', 'persistence', 'session', 'timeout', '
       fs.writeFileSync(path.join(dir, 'i18n/fi.json'), '[1, 2')
       fs.copyFileSync(path.join(__dirname, '..', 'BoardLanguage.qml'), path.join(dir, 'BoardLanguage.qml'))
     }
+    if (scenario === 'library') {
+      for (const folder of ['boards', 'trash']) fs.mkdirSync(path.join(dir, folder), { mode: 0o700 })
+      fs.writeFileSync(path.join(dir, 'boards/draft.json'), 'draft')
+      fs.writeFileSync(path.join(dir, 'boards/late.json'), 'late')
+      fs.writeFileSync(path.join(dir, 'boards/open.json'), 'open')
+      fs.writeFileSync(path.join(dir, 'trash/old.json'), 'old')
+      fs.writeFileSync(path.join(dir, 'trash/index.json'), JSON.stringify({
+        version: 1, entries: [{ file: 'old.json', path: 'old.json', dir: false }]
+      }))
+      // Exercise the real helper and its private reply. Force a cross-device
+      // move, then fail publication and rollback. On the final request
+      // succeed with a writer still editing the original during publication.
+      fs.writeFileSync(path.join(dir, 'failed-move.py'), `import errno
+import BoardFiles
+errors = iter([errno.EXDEV, errno.ENOSPC, errno.EIO])
+publish = BoardFiles.move_new
+writer = None
+def fail_move(source, target):
+    global writer
+    if source.endswith('/late.json'):
+        writer = open(source, 'ab', buffering=0)
+    elif writer:
+        publish(source, target)
+        writer.write(b'-edit')
+        writer.close()
+        return
+    raise OSError(next(errors), 'injected move failure')
+BoardFiles.move_new = fail_move
+BoardFiles.main()
+`)
+    }
     if (scenario === 'versions') {
       // The folders the plugin makes private as it starts, and one board.
       for (const folder of ['boards', 'backups', 'versions']) fs.mkdirSync(path.join(dir, folder), { mode: 0o700 })
@@ -196,7 +227,7 @@ esac
       fs.writeFileSync(path.join(dir, 'slow.json'), 'previous')
     }
     for (const file of ['LineField.qml', 'BoardPersistence.qml', 'BoardSession.qml', 'BoardExchange.qml', 'BoardStore.js', 'BoardFiles.sh', 'BoardFiles.py', 'BoardFileProcess.qml', 'BoardProcess.qml',
-                        'BoardDocument.qml'])
+                        'BoardDocument.qml', 'BoardLibrary.qml'])
       fs.copyFileSync(path.join(__dirname, '..', file), path.join(dir, file))
     // The scenarios import the repository from two folders up; here it is the
     // folder they run in.

@@ -3,6 +3,15 @@
 Notable changes, newest first. Board file versions are noted where they moved,
 since older boards are migrated on load rather than rejected.
 
+## Unreleased
+
+### Fixed
+
+- If a move between filesystems fails and the original cannot be put back,
+  the board browser now shows where to [recover the board or folder](docs/files.md#where-your-board-lives).
+  Moving also protects a replacement at the old name on filesystems that
+  require hard links and checks for edits during the copy.
+
 ## 0.7.2 — 2026-12-15
 
 ### Fixed

@@ -988,7 +988,8 @@ backup before replacement and clean staging on failure. Renames refuse an
 existing destination atomically; cross-filesystem moves copy into a private
 staging directory before publication. Publishing remains no-clobber and
 owner-only. Symlink confinement and private-directory ownership checks remain.
-Filesystem failures do not print filenames from the helper.
+Helper diagnostics omit filenames. A retained original's path goes to the
+library through the private stdout reply.
 
 `tests/private-files.py` holds a real save at its lock and inspects argv,
 environment and child PIDs after the private request was consumed. A title
@@ -1334,3 +1335,30 @@ adversarial audit of `BoardFiles.py` / QML / CLI rollback semantics:
 - Residual POSIX limit documented explicitly: an uncooperative writer holding
   an open write descriptor to an exchanged inode can continue writing to it
   after `same_identity` succeeds (cannot be prevented without mandatory locks).
+
+### Cross-filesystem moves — 2026-12-15
+
+[The review of 0.7.2](https://github.com/omacom/omarchy-plugin-marketplace/issues/18192#issuecomment-7744306038)
+found that a failed move could delete its only copy during rollback.
+`move_parked` now parks the original in a private sibling directory made
+with `mkdtemp`. Only the destination stage has automatic recursive cleanup.
+Rollback uses no-clobber publication. On failure, exit 9 returns the recovery
+path to the browser and leaves the trash index and earlier versions alone.
+An interruption immediately after parking also leaves the original on disk.
+The hard-link fallback parks the source first so cleanup cannot unlink a
+replacement at the old name.
+
+For cross-filesystem copies, `move_stamp` checks the source tree before copying,
+before publication and before cleanup. It hashes names and file metadata,
+without reading board contents or following links. Each pass visits each entry
+once and sorts names per directory. Memory holds the current traversal's
+directory listings and a fixed-size digest. A change before publication aborts
+the move. If the last check fails, the published destination keeps its index
+and versions, and the browser reports the retained original. An open writer
+can still write after the last check, as with a save.
+
+`tests/private-files.py` covers collisions at both names, partial copies,
+rollback I/O errors, interruption, hard-link fallback and edits to an open
+file while a sibling is copied or the destination is published.
+`tests/qml/tst_library.qml` verifies that the paths shown for rename, trash
+and restore contain the original bytes and that the index follows publication.

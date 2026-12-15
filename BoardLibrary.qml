@@ -299,6 +299,18 @@ Item {
     restoreProc.running = true
   }
 
+  // A failed rollback or a late edit can leave a private recovery copy.
+  // The browser may have closed while the helper was running.
+  function moveFeedback(code, path, reason) {
+    if (code === 0 && !path) return
+    var message = reason
+    if (code === 0) message = library.t("moved — check for later edits in %1", path)
+    else if (code === 7) message = library.t("move stopped — the original changed during the copy")
+    else if (code === 9 && path) message = library.t("move failed — recover the original from %1", path)
+    if (library.showing) library.message = message
+    else library.notice(message)
+  }
+
   function toggleTrash() {
     library.inTrash = !library.inTrash
     library.index = 0
@@ -430,6 +442,7 @@ Item {
     id: moveProc
     property string renamedFrom: ""
     property string renamedTo: ""
+    stdout: StdioCollector { id: renameRecovery; waitForEnd: true }
     onExited: function (code) {
       // Follow every open board, whether it was renamed itself or sits inside
       // a folder that was. The list is read once: following one changes it.
@@ -445,7 +458,7 @@ Item {
             library.openBoardMoved(open[i], moveProc.renamedTo + open[i].slice(from.length))
         }
       }
-      if (code !== 0) library.message = library.t("could not rename that; destination exists or path is unavailable")
+      library.moveFeedback(code, renameRecovery.text, library.t("could not rename that; destination exists or path is unavailable"))
       library.rescan()
     }
   }
@@ -453,15 +466,15 @@ Item {
   BoardFileProcess {
     id: trashProc
     property var pendingEntry: null
+    stdout: StdioCollector { id: trashRecovery; waitForEnd: true }
     onExited: function (code) {
       if (code === 0 && trashProc.pendingEntry) {
         var next = library.trashEntries.slice()
         next.push(trashProc.pendingEntry)
         library.saveTrashIndex(next)
-        library.notice(library.t("moved to the trash · t in the browser to get it back"))
-      } else if (code !== 0) {
-        library.message = library.t("could not move that to the trash")
+        if (!trashRecovery.text) library.notice(library.t("moved to the trash · t in the browser to get it back"))
       }
+      library.moveFeedback(code, trashRecovery.text, library.t("could not move that to the trash"))
       trashProc.pendingEntry = null
       library.rescan()
     }
@@ -470,13 +483,13 @@ Item {
   BoardFileProcess {
     id: restoreProc
     property string entryFile: ""
+    stdout: StdioCollector { id: restoreRecovery; waitForEnd: true }
     onExited: function (code) {
       if (code === 0) {
         library.saveTrashIndex(Store.withoutTrash(library.trashEntries, restoreProc.entryFile))
         library.message = library.t("restored")
-      } else {
-        library.message = library.t("could not restore that; something is in its place")
       }
+      library.moveFeedback(code, restoreRecovery.text, library.t("could not restore that; something is in its place"))
       restoreProc.entryFile = ""
       library.rescan()
     }
