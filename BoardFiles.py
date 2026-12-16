@@ -13,7 +13,7 @@ import os
 import re
 import stat
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 # shutil, tempfile and ctypes cost about 35 ms to import, more than Python's
 # own start. They are imported by the operations that use them, so a revision,
@@ -117,11 +117,14 @@ def stat_plain(path):
     return info
 
 
+def stat_key(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def same_stat(one, other):
     if one is None or other is None:
         return one is other
-    return (one.st_dev, one.st_ino, one.st_size, one.st_mtime_ns, one.st_ctime_ns) == (
-        other.st_dev, other.st_ino, other.st_size, other.st_mtime_ns, other.st_ctime_ns)
+    return stat_key(one) == stat_key(other)
 
 
 def same_identity(one, other):
@@ -256,14 +259,22 @@ def renameat2(source, destination, flags):
         raise OSError(error, os.strerror(error))
 
 
+UNSUPPORTED_RENAME = (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP)
+
+
 def move_new(source, destination):
     # Linux renameat2(RENAME_NOREPLACE), like mv -nT without a race between
-    # checking the destination and renaming. Falls back to atomic os.link for
-    # non-directories on filesystems that reject renameat2 flags (e.g. NFS/FUSE).
+    # checking the destination and renaming.
+    renameat2(source, destination, 1)
+
+
+def move_staged(source, destination):
+    # Only a private source can safely be unlinked after linking. A board at
+    # its public name could have been replaced between those two operations.
     try:
-        renameat2(source, destination, 1)
+        move_new(source, destination)
     except OSError as error:
-        if error.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP) or os.path.isdir(source):
+        if error.errno not in UNSUPPORTED_RENAME or os.path.isdir(source):
             raise
         os.link(source, destination, follow_symlinks=False)
         try:
@@ -514,7 +525,7 @@ def preserve_evicted(staged, evicted, backup, set_keep):
             suffix = f'.conflict-{stamp}' + (f'-{seq}' if seq else '')
             candidate = backup + suffix
             try:
-                move_new(staged, candidate)
+                move_staged(staged, candidate)
                 set_keep(False)
                 return candidate
             except FileExistsError:
@@ -530,7 +541,7 @@ def preserve_evicted(staged, evicted, backup, set_keep):
                         if not same_content_stat(os.fstat(original.fileno()), orig_info):
                             return None
                         try:
-                            move_new(tmp, candidate)
+                            move_staged(tmp, candidate)
                             set_keep(False)
                             return candidate
                         except FileExistsError:
@@ -614,7 +625,7 @@ def replace_board(staged, board, backup, lock, expected, versions, versions_root
                 ensure_unchanged(board, info)
                 if info is None:
                     try:
-                        move_new(staged, board)
+                        move_staged(staged, board)
                     except FileExistsError:
                         ensure_unchanged(board, None)
                         raise
@@ -660,6 +671,110 @@ def replace_board(staged, board, backup, lock, expected, versions, versions_root
         finally:
             if original is not None:
                 original.close()
+
+
+def move_stamp(parked):
+    # A writer can still hold an open board while a sibling is being copied.
+    # Its edit won't change the parent directory's timestamps. Hash the names
+    # and stats in order so we needn't keep a second tree of metadata in RAM.
+    import hashlib
+    stamp = hashlib.sha256()
+
+    def visit(path):
+        info = os.lstat(path)
+        stamp.update(os.fsencode(path) + b'\0')
+        stamp.update(str(stat_key(info)).encode('ascii'))
+        if stat.S_ISDIR(info.st_mode):
+            for name in sorted(os.listdir(path)):
+                visit(os.path.join(path, name))
+        elif stat.S_ISLNK(info.st_mode) and path != parked:
+            return  # copytree preserves nested links without following them.
+        elif not stat.S_ISREG(info.st_mode):
+            refuse()
+
+    visit(parked)
+    return stamp.digest()
+
+
+def publish_parked(parked, new, cross_device):
+    import shutil
+    import tempfile
+
+    if not cross_device:
+        # Rename flags were unsupported. A hard link publishes the same
+        # inode, so even a writer holding it open writes to the destination.
+        if not stat.S_ISREG(os.lstat(parked).st_mode):
+            refuse()
+        try:
+            os.link(parked, new, follow_symlinks=False)
+            return None
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+
+    # Only the destination copy is disposable. Once published, a failure to
+    # remove its empty stage must not cause rollback or skip the trash index.
+    before = move_stamp(parked)
+    with tempfile.TemporaryDirectory(prefix='.omarchyform-move-', dir=os.path.dirname(new) or '.',
+                                     ignore_cleanup_errors=True) as stage:
+        copied = os.path.join(stage, 'entry')
+        if stat.S_ISDIR(os.lstat(parked).st_mode):
+            shutil.copytree(parked, copied, symlinks=True)
+        else:
+            shutil.copy2(parked, copied, follow_symlinks=False)
+        if move_stamp(parked) != before:
+            refuse(7)
+        move_staged(copied, new)
+    return before
+
+
+def move_parked(old, new, cross_device):
+    import shutil
+    import tempfile
+
+    # The source may be the only copy. Never put it under automatic recursive
+    # cleanup, even for an interrupt immediately after the first rename.
+    park = tempfile.mkdtemp(prefix='.omarchyform-park-', dir=os.path.dirname(old) or '.')
+    parked = os.path.join(park, 'entry')
+    try:
+        if not cross_device:
+            # Without rename flags we also need hard links to put the board
+            # back. Discover a filesystem lacking both before moving it.
+            with temporary_file(park) as (_, probe, _):
+                os.link(probe, parked, follow_symlinks=False)
+                os.unlink(parked)
+        os.rename(old, parked)
+        try:
+            before = publish_parked(parked, new, cross_device)
+        except BaseException:
+            try:
+                move_staged(parked, old)
+            except OSError:
+                # The old name may belong to another writer. Report the
+                # retained original through the private reply, never stderr.
+                sys.stdout.write(parked)
+                refuse(9)
+            raise
+        # Publication succeeded, so the index and versions must follow it.
+        # Keep the original if a late edit or I/O error prevents verifying it.
+        if before is not None:
+            try:
+                unchanged = move_stamp(parked) == before
+            except (OSError, SystemExit, RecursionError):
+                unchanged = False
+            if not unchanged:
+                sys.stdout.write(parked)
+                return
+        with suppress(OSError):
+            if stat.S_ISDIR(os.lstat(parked).st_mode):
+                shutil.rmtree(parked)
+            else:
+                os.unlink(parked)
+    finally:
+        # Empty after a successful rollback or a failed initial rename.
+        # rmdir cannot remove a parked board if rollback failed.
+        with suppress(OSError):
+            os.rmdir(park)
 
 
 def follow_versions(old, new, root):
@@ -865,7 +980,6 @@ def run(op, args, source):
     elif op == 'mkdir':
         os.mkdir(confined(*args), mode=0o700)
     elif op == 'move':
-        import shutil
         source_root, source_name, target_root, target_name = args[:4]
         versions_from, versions_to, versions_root = (args[4:] + [''] * 3)[:3]
         old = confined(source_root, source_name)
@@ -874,30 +988,12 @@ def run(op, args, source):
         try:
             move_new(old, new)
         except OSError as error:
-            if error.errno != errno.EXDEV:
+            if error.errno == errno.EXDEV:
+                move_parked(old, new, cross_device=True)
+            elif error.errno in UNSUPPORTED_RENAME and stat.S_ISREG(os.lstat(old).st_mode):
+                move_parked(old, new, cross_device=False)
+            else:
                 raise
-            # Roots may live on different filesystems. Park the source on its
-            # own filesystem first so a concurrent replacement at `old` is
-            # never deleted, then copy privately beside the destination and
-            # publish without replacing a collision.
-            import tempfile
-            with tempfile.TemporaryDirectory(prefix='.omarchyform-park-', dir=os.path.dirname(old) or '.') as park:
-                parked = os.path.join(park, 'entry')
-                os.rename(old, parked)
-                try:
-                    with tempfile.TemporaryDirectory(prefix='.omarchyform-move-', dir=os.path.dirname(new) or '.') as stage:
-                        copied = os.path.join(stage, 'entry')
-                        if os.path.isdir(parked):
-                            shutil.copytree(parked, copied, symlinks=True)
-                        else:
-                            shutil.copy2(parked, copied, follow_symlinks=False)
-                        move_new(copied, new)
-                except BaseException:
-                    try:
-                        move_new(parked, old)
-                    except OSError:
-                        pass
-                    raise
         follow_versions(versions_from, versions_to, versions_root)
     elif op == 'purge':
         import shutil
@@ -950,7 +1046,7 @@ def run(op, args, source):
                         copy.close()
                         os.chmod(tmp, 0o600)
                         try:
-                            move_new(tmp, target)
+                            move_staged(tmp, target)
                             break
                         except FileExistsError:
                             number += 1

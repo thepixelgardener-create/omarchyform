@@ -2880,6 +2880,9 @@ function parseListing(out) {
     var type = lines[i].slice(0, tab)
     var path = lines[i].slice(tab + 1)
     if (!path) continue
+    // A move's private staging tree can be incomplete. A recovery folder
+    // can look empty even when its extensionless entry is the only board.
+    if (/(^|\/)\.omarchyform-(park|move)-[a-z0-9_]{8}(\/|$)/.test(path)) continue
     if (type === "d") rows.push({ path: path, dir: true })
     else if (type === "f" && path.slice(-5) === ".json") rows.push({ path: path, dir: false })
   }

@@ -776,6 +776,18 @@ function tests(S) {
     eq(S.parseListing(null), [], "no listing at all")
   })
 
+  test("private move folders and their boards stay out of browsing and search", () => {
+    const e = S.parseListing([
+      "d\twork/.omarchyform-park-ab12_345",
+      "f\twork/.omarchyform-park-ab12_345/entry/only.json",
+      "d\t.omarchyform-move-12345678",
+      "f\t.omarchyform-move-12345678/entry/draft.json",
+      "d\t.omarchyform-park-notes",
+      "f\twork/recovered.json"
+    ].join("\n"))
+    eq(e.map(x => x.path), [".omarchyform-park-notes", "work/recovered.json"])
+  })
+
   test("childrenOf shows one level, folders first", () => {
     const root = S.childrenOf(listing(), "")
     eq(root.map(e => e.path), ["work", "inbox.json", "notes.json"], "root level")

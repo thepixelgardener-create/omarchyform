@@ -56,6 +56,18 @@ it when it is renamed, moved or deleted from the board browser; moved by hand,
 they stay behind under the old name, and a new board made under that name
 starts without them.
 
+**Recovering a failed move.** If the board browser cannot put a board or
+folder back, it shows the path to the original. Turn on hidden files in
+your file manager and look for `.omarchyform-park-*/entry` beside the old
+name, or in `trash/` if you were restoring something. These private folders
+stay out of the board browser. Copy `entry` to an unused name under
+`boards/`, adding `.json` for a single board. Open the copy and check it
+before removing the recovery folder. Leave any file at the old name alone.
+
+If the browser says the move completed but asks you to check for later
+edits, compare `entry` with the destination. An editor may have written to
+the original while the move was finishing.
+
 Every write to a board goes through one coordinated step: the file is replaced
 under a lock, and only if it is still the version the writer last read. The
 version it replaces is kept first. So two writers that both read the same board

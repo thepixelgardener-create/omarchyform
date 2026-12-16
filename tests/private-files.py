@@ -5,6 +5,7 @@ import fcntl
 import importlib.util
 import io
 import os
+import shutil
 import socket
 import stat
 from pathlib import Path
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 HELPER = Path(__file__).resolve().parent.parent / 'BoardFiles.py'
 
@@ -95,14 +97,19 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     helper.run('move', [str(boards), 'cross.json', str(backups), 'cross.json'], None)
     assert (backups / 'cross.json').read_bytes() == b'across'
     assert not (boards / 'cross.json').exists()
+    assert not list(boards.glob('.omarchyform-park-*'))
+    assert not list(backups.glob('.omarchyform-move-*'))
     (boards / 'cross.json').write_bytes(b'preserved')
     try:
         helper.run('move', [str(boards), 'cross.json', str(backups), 'cross.json'], None)
         raise AssertionError('collision must fail')
     except FileExistsError:
         pass
+    finally:
+        helper.move_new = native_move
     assert (boards / 'cross.json').read_bytes() == b'preserved'
     assert (backups / 'cross.json').read_bytes() == b'across'
+    assert not list(boards.glob('.omarchyform-park-*'))
     assert not list(backups.glob('.omarchyform-move-*'))
     for malformed in [b'commit\0', b'commit\0' + b'9999\0', b'commit\0' + b'1\0' + b'x' * 65536]:
         result = subprocess.run(['python3', str(HELPER)], input=malformed, capture_output=True, timeout=5)
@@ -603,6 +610,21 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
         assert failed_closed, 'existing-board commit must fail closed without RENAME_EXCHANGE'
         assert fallback_board.read_bytes() == b'v1-via-link' and not fallback_backup.exists()
         assert not list(boards.glob('.omarchyform-*')) and not list(backups.glob('.omarchyform-*'))
+
+        # A writer can reclaim the source name as soon as the hard link
+        # publishes the destination. Move cleanup must never unlink that edit.
+        moving, moved = boards / 'before.json', boards / 'after.json'
+        moving.write_bytes(b'original')
+        def link_then_replace(old, new, **kwargs):
+            native_link(old, new, **kwargs)
+            if new == str(moved):
+                atomic_replace(moving, b'new writer')
+        helper.os.link = link_then_replace
+        code, _, _ = run_in_process('move', [boards, moving.name, boards, moved.name])
+        assert code == 0 and moved.read_bytes() == b'original'
+        assert moving.is_file() and moving.read_bytes() == b'new writer', 'move unlinked a later edit'
+        assert not list(boards.glob('.omarchyform-park-*'))
+
         # New-board creation also fails closed if neither renameat2 nor os.link is supported.
         def eopnotsupp_link(*args, **kwargs):
             raise OSError(errno.EOPNOTSUPP, 'os.link unsupported fixture')
@@ -614,6 +636,13 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
         except OSError as err:
             link_failed_closed = err.errno == errno.EOPNOTSUPP
         assert link_failed_closed and not fresh_no_link.exists()
+        try:
+            run_in_process('move', [boards, moved.name, boards, fresh_no_link.name])
+            raise AssertionError('move requires no-clobber publication')
+        except OSError as err:
+            assert err.errno == errno.EOPNOTSUPP
+        assert moved.read_bytes() == b'original' and not fresh_no_link.exists()
+        assert not list(boards.glob('.omarchyform-park-*'))
     finally:
         helper.renameat2 = native_renameat2
         helper.os.link = native_link
@@ -823,5 +852,119 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     ki_detached = list(boards.glob('.omarchyform-*'))
     assert len(ki_detached) == 1 and ki_detached[0].read_bytes() == b'evicted-must-survive-sigint'
     ki_detached[0].unlink()
+
+    # 18. A failed cross-filesystem move whose rollback also fails must
+    # report where the original can be recovered, with versions untouched.
+    trash = root / 'trash'
+    trash.mkdir()
+    histories = {boards: versions_root / 'v1', trash: versions_root / 'trash'}
+    def failed_move(source, target, on_rollback):
+        before = histories[source.parent] / source.name
+        after = histories[target.parent] / target.name
+        before.mkdir(parents=True)
+        version = before / '20200101-000000.json'
+        version.write_bytes(b'earlier')
+        def move(old, new):
+            if old == str(source):
+                raise OSError(errno.EXDEV, 'cross-device fixture')
+            if new == str(source):
+                on_rollback()
+            native_move(old, new)
+        helper.move_new = move
+        try:
+            code, out, _ = run_in_process('move', [source.parent, source.name, target.parent, target.name,
+                                                   before, after, versions_root])
+        finally:
+            helper.move_new = native_move
+        park, = source.parent.glob('.omarchyform-park-*')
+        assert stat.S_IMODE(park.stat().st_mode) == 0o700
+        assert code == 9 and out == str(park / 'entry')
+        assert version.read_bytes() == b'earlier' and not after.exists()
+        assert not list(target.parent.glob('.omarchyform-move-*'))
+        return Path(out)
+
+    # A collision at publication, then a different writer takes the old name.
+    original, taken = boards / 'moving.json', trash / 'taken.json'
+    original.write_bytes(b'only copy')
+    taken.write_bytes(b'already in trash')
+    kept = failed_move(original, taken, lambda: original.write_bytes(b'new owner'))
+    assert kept.read_bytes() == b'only copy'
+    assert original.read_bytes() == b'new owner' and taken.read_bytes() == b'already in trash'
+
+    # Restoring a folder runs out of space mid-copy, then
+    # the filesystem refuses to put the folder back even with its name free.
+    folder, restored = trash / 'folder', boards / 'restored'
+    folder.mkdir()
+    (folder / 'nested.json').write_bytes(b'only nested copy')
+    def short_copy(old, new, **kwargs):
+        Path(new).write_bytes(b'partial')
+        raise OSError(errno.ENOSPC, 'injected copy failure')
+    def fail_put_back():
+        raise OSError(errno.EIO, 'injected rollback failure')
+    with patch.object(shutil, 'copyfile', short_copy):
+        kept = failed_move(folder, restored, fail_put_back)
+    assert (kept / 'nested.json').read_bytes() == b'only nested copy'
+    assert not folder.exists() and not restored.exists()
+
+    # 19. Parking a board does not stop a writer with an open descriptor.
+    # Edit the first file while copying its sibling. No folder timestamp
+    # changes, but publishing this copy would discard the edit.
+    tree = boards / 'work'
+    tree.mkdir()
+    for name in ('one.json', 'two.json'):
+        (tree / name).write_bytes(b'current')
+    native_copy = shutil.copyfile
+    copied = []
+    def copy_then_edit(old, new, **kwargs):
+        result = native_copy(old, new, **kwargs)
+        copied.append(Path(old).name)
+        if len(copied) == 2:
+            writers[copied[0]].write(b'-edited')
+        return result
+    def cross_tree(old, new):
+        if old == str(tree):
+            raise OSError(errno.EXDEV, 'cross-device fixture')
+        native_move(old, new)
+    with (tree / 'one.json').open('ab', buffering=0) as one, (tree / 'two.json').open('ab', buffering=0) as two:
+        writers = {'one.json': one, 'two.json': two}
+        with patch.object(helper, 'move_new', cross_tree), patch.object(shutil, 'copyfile', copy_then_edit):
+            code, _, _ = run_in_process('move', [boards, 'work', trash, 'work'])
+    assert code == 7 and (tree / copied[0]).read_bytes() == b'current-edited'
+    assert not (trash / 'work').exists() and not list(trash.glob('.omarchyform-move-*'))
+
+    # An edit during publication is too late to cancel the move. Keep
+    # both the published board and the edit, and tell the library where.
+    source = boards / 'cross.json'
+    source.write_bytes(b'published')
+    with source.open('ab', buffering=0) as writer:
+        def publish_then_edit(old, new):
+            crossing(old, new)
+            writer.write(b'-then-edited')
+        with patch.object(helper, 'move_new', publish_then_edit):
+            code, out, _ = run_in_process('move', [boards, source.name, trash, 'late.json'])
+    assert code == 0 and not source.exists() and (trash / 'late.json').read_bytes() == b'published'
+    assert Path(out).read_bytes() == b'published-then-edited'
+
+    # 20. An interrupt just after the source rename can arrive before the
+    # copy even starts. Cleanup must leave the original somewhere recoverable.
+    (boards / 'cross.json').write_bytes(b'before-interrupt')
+    native_rename = os.rename
+    def interrupt_park(old, new):
+        native_rename(old, new)
+        if old == str(boards / 'cross.json'):
+            raise KeyboardInterrupt()
+    helper.move_new = crossing
+    helper.os.rename = interrupt_park
+    try:
+        run_in_process('move', [boards, 'cross.json', trash, 'interrupted.json'])
+        raise AssertionError('interrupt must propagate')
+    except KeyboardInterrupt:
+        pass
+    finally:
+        helper.os.rename = native_rename
+        helper.move_new = native_move
+    survivors = [boards / 'cross.json', *boards.glob('.omarchyform-park-*/entry')]
+    assert any(p.is_file() and p.read_bytes() == b'before-interrupt' for p in survivors)
+    assert not (trash / 'interrupted.json').exists()
 
 print('ok — private filesystem transport: titles absent from argv/environment, no children, commit/backup/conflict/collision semantics')
