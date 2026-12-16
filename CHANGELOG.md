@@ -7,10 +7,27 @@ since older boards are migrated on load rather than rejected.
 
 ### Fixed
 
-- If a move between filesystems fails and the original cannot be put back,
-  the board browser now shows where to [recover the board or folder](docs/files.md#where-your-board-lives).
-  Moving also protects a replacement at the old name on filesystems that
-  require hard links and checks for edits during the copy.
+- Board saves and restores now wait for storage to confirm the new data,
+  backup and directory changes. A late sync error reports where to look
+  and preserves recovery files. If the writer stops halfway through a
+  save, the incomplete board is refused. The trash can recover a new entry
+  and its history if the shell stops between moving the board and updating
+  the index.
+- Moves across filesystems keep the original board or folder so an editor
+  still writing to it cannot lose its last changes. The browser shows where
+  to [recover and clean up the original](docs/files.md#where-your-board-lives).
+  Purging trash leaves recovery files alone. Each such move can use extra disk space.
+- Saves and restores stop if a writer has the old file open or the filesystem
+  cannot grant a Linux file lease. Interrupted swaps keep competing files
+  and report where to find them, including across filesystems.
+- Restore and explicit replacement now stop if a required earlier version
+  cannot be kept. A clock change no longer lets rapid saves exhaust history.
+  Moving or importing a board cannot clear a concurrent save's new history.
+  CLI repairs of oversized boards require a new output name or explicit force.
+- The browser lists boards through a linked library root, keeps the recovery
+  notice visible and merges pending trash changes into the latest index.
+  Closing warns about unsaved trash changes. Restores keep edits and renames
+  from racing the swap.
 
 ## 0.7.2 — 2026-12-15
 

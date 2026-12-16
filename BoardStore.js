@@ -1117,6 +1117,7 @@ function paletteTint(palette, group, tint) {
 // The tiers, in order:
 //
 //   none            the line is not on screen at all
+//   linkEdit        the connector label editor occupies the line.
 //   saveError       the board is not being saved, and here is why. These are
 //   trashIndexError conditions rather than events: none of them fades, and each
 //   conflict        names something to be done before edits reach the disk.
@@ -1132,6 +1133,8 @@ function paletteTint(palette, group, tint) {
 //   gluing
 //   flash           what just happened, and goes away by itself.
 //   switching       what it is busy with.
+//   recovery        where to find retained files in the browser.
+//   link            what the keys do for the selected connector.
 //   hints           nothing in particular: the keys.
 //
 // A write on its way is not on the list: the disk beside the name says it.
@@ -1139,7 +1142,7 @@ function paletteTint(palette, group, tint) {
 // the keys blink out of the header and back.
 var STATUS_TIERS = ["none", "linkEdit", "saveError", "trashIndexError", "conflict", "damaged", "failure",
                     "palette", "arrange", "backgrounds", "editing", "linking", "gluing",
-                    "flash", "switching", "link", "hints"]
+                    "flash", "switching", "recovery", "link", "hints"]
 
 function statusTier(s) {
   if (!s) return "none"
@@ -1160,6 +1163,7 @@ function statusTier(s) {
   if (s.gluing) return "gluing"
   if (s.statusText !== "") return "flash"
   if (s.switching) return "switching"
+  if (s.recovery && s.active !== false) return "recovery"
   // The keys are for the pane the keyboard is in. Beside it, a pane that is
   // only being looked at says nothing until it has something to say.
   return s.active === false ? "none" : s.selectedLink ? "link" : "hints"
@@ -3009,6 +3013,9 @@ function trashEntriesOf(parsed) {
     var e = parsed.entries[i]
     if (!e || typeof e !== "object") continue
     if (typeof e.file !== "string" || !nameIsValid(e.file)) continue
+    // A hand-edited index must never offer itself or a retained original
+    // for restore or permanent deletion.
+    if (e.file === "index.json" || /^\.omarchyform-(?:(?:park|move)-)?[a-z0-9_]{8}$/.test(e.file)) continue
     if (!safeRelative(e.path)) continue
     out.push({ file: e.file, path: e.path, dir: e.dir === true, at: typeof e.at === "string" ? e.at : "" })
   }
@@ -3019,15 +3026,45 @@ function writeTrash(entries) {
   return JSON.stringify({ version: 1, entries: entries }, null, 2) + "\n"
 }
 
-// Flattened, stamped, and never colliding with something already in there.
+// The move and the index write can be separated by a crash. New names
+// encode the original path reversibly, including literal "~" and "__".
+// The collision count comes before the path so no suffix is ambiguous.
 function trashFile(entries, relative, stamp) {
-  var base = String(stamp) + "-" + String(relative).replace(/\//g, "__")
+  var encoded = String(relative).replace(/~/g, "~0").replace(/\//g, "~1")
   var taken = Object.create(null)
   for (var i = 0; i < entries.length; i++) taken[entries[i].file] = true
-  var candidate = base
+  var candidate = stamp + "~~" + encoded
   var n = 2
-  while (taken[candidate]) { candidate = base + "-" + n; n++ }
+  while (taken[candidate]) { candidate = stamp + "~" + n + "~" + encoded; n++ }
   return candidate
+}
+
+// Both formats can be checked for presence. An older flattened name
+// needs its index entry because "__" could also be part of a board name.
+function recoverTrash(entries, listing) {
+  var pattern = /^(\d{8}-\d{6})~\d*~(.+)$/
+  var present = Object.create(null)
+  var legacy = Object.create(null)
+  var lines = listing.split("\n")
+  for (var i = 0; i < lines.length; i++) {
+    var file = lines[i].slice(2)
+    if (/^\d{8}-\d{6}-/.test(file)) { legacy[file] = true; continue }
+    var match = pattern.exec(file)
+    if (!match || !nameIsValid(file) || /~(?![01])/.test(match[2])) continue
+    var path = match[2].replace(/~1/g, "/").replace(/~0/g, "~")
+    if (!safeRelative(path) || !/^[df]\t/.test(lines[i])) continue
+    present[file] = { file: file, path: path, dir: lines[i][0] === "d", at: match[1] }
+  }
+  var out = []
+  for (var j = 0; j < entries.length; j++) {
+    var entry = entries[j]
+    if (/^\d{8}-\d{6}-/.test(entry.file) ? legacy[entry.file] : !pattern.test(entry.file) || present[entry.file])
+      out.push(entry)
+    delete present[entry.file]
+  }
+  var remaining = Object.keys(present)
+  for (var k = 0; k < remaining.length; k++) out.push(present[remaining[k]])
+  return out
 }
 
 function withoutTrash(entries, file) {

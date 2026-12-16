@@ -52,10 +52,12 @@ function fixture() {
 }
 
 for (const operation of ['publish', 'copy', 'export']) {
-  for (const code of [0, 1]) {
+  for (const code of [0, 1, 12]) {
     const c = fixture()
     c.exchange.operation = operation
+    if (code === 12) c.exchange.pendingLanded = ['referenced.png']
     c.exited('publish', code)
+    if (code === 12) assert.equal(c.exchange.discardImages.running, false, 'a visible copy keeps its images on sync failure')
     assert.equal(c.signals.length, 1)
     assert.equal(c.signals[0].pane, c.a, operation + ': completion belongs to its original pane')
     assert.equal(c.exchange.busy, false)

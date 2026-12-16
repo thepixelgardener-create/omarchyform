@@ -20,6 +20,7 @@ from contextlib import contextmanager, suppress
 # a size or a path check, which the board asks for most, starts in about 20.
 
 MAX_BOARD_BYTES = 33554432
+MAX_TRASH_SCAN = 10000
 os.umask(0o077)
 
 
@@ -195,8 +196,82 @@ def read_bounded(path):
         return data.getvalue()
 
 
+def sync_file(stream):
+    # Use the writing descriptor, while it can still report writeback errors.
+    stream.flush()
+    os.fsync(stream.fileno())
+
+
+def sync_directory(folder):
+    fd = os.open(folder or '.', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def sync_parent(path):
+    sync_directory(os.path.dirname(path))
+
+
+def ensure_directory(folder):
+    # A synced file can still be unreachable if a newly created ancestor
+    # disappears. Persist each new name in its parent, starting at the top.
+    missing = []
+    current = folder
+    while current and not os.path.isdir(current):
+        missing.append(current)
+        above = os.path.dirname(current)
+        if above == current:
+            break
+        current = above
+    for path in reversed(missing):
+        created = False
+        try:
+            os.mkdir(path, 0o700)
+            created = True
+        except FileExistsError:
+            if not os.path.isdir(path):
+                raise
+        try:
+            sync_parent(path)
+        except OSError:
+            # A retry must not mistake the failed creation for a settled
+            # ancestor. Never remove a nonempty directory.
+            if created:
+                with suppress(OSError):
+                    os.rmdir(path)
+            raise
+
+
 def parents(path):
-    os.makedirs(os.path.dirname(path) or '.', mode=0o700, exist_ok=True)
+    ensure_directory(os.path.dirname(path) or '.')
+
+
+def sync_failed(path):
+    # A name has already changed. Callers must not treat this as an
+    # untouched destination or discard files referenced by the new board.
+    sys.stdout.write(path)
+    refuse(12)
+
+
+def sync_published(path, recovery=None):
+    try:
+        sync_parent(path)
+    except OSError:
+        sync_failed(recovery or path)
+
+
+def sync_move(old, new):
+    # Finish moving history for a visible rename even if a sync fails.
+    # Publish the destination first, including across two directories.
+    try:
+        sync_parent(new)
+        if os.path.dirname(old) != os.path.dirname(new):
+            sync_parent(old)
+        return True
+    except OSError:
+        return False
 
 
 @contextmanager
@@ -218,6 +293,23 @@ def locked(path):
     with os.fdopen(fd, 'a+b') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
+
+
+@contextmanager
+def history_lock(root, exclusive=False):
+    # A new board name becomes visible before its old history is cleared or
+    # moved. Keep a second helper from saving a version into that gap. Saves
+    # on different boards can still proceed together under their own locks.
+    if not root:
+        yield
+        return
+    ensure_directory(root)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
 
 
 @contextmanager
@@ -288,6 +380,37 @@ def exchange_files(source, destination):
     renameat2(source, destination, 2)
 
 
+@contextmanager
+def read_lease(original):
+    # flock only coordinates our own writers. A Linux read lease also refuses
+    # an outstanding writable descriptor or mapping. Hold it just across the
+    # swap and check for a new open trying to break it before releasing it.
+    # A break delivers SIGIO. Let the kernel's F_GETLEASE report it instead
+    # of terminating this helper with a swap in flight.
+    import signal
+    previous = signal.signal(signal.SIGIO, signal.SIG_IGN)
+    try:
+        try:
+            fcntl.fcntl(original, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+        except AttributeError:
+            refuse(10)
+        except OSError as error:
+            refuse(6 if error.errno == errno.EAGAIN else 10)
+        yield
+    finally:
+        # Closing the descriptor releases the lease, including on interrupts.
+        with suppress(OSError):
+            original.close()
+        signal.signal(signal.SIGIO, previous)
+
+
+def lease_intact(original):
+    try:
+        return fcntl.fcntl(original, fcntl.F_GETLEASE) == fcntl.F_RDLCK
+    except (AttributeError, OSError):
+        return False
+
+
 # Earlier versions of a board: the file a save is about to replace, kept in a
 # folder of the board's own outside the boards tree. A board is saved every
 # time typing pauses, so not every save is kept: one at most every ten
@@ -342,7 +465,11 @@ def same_bytes(original, info, other):
         while remaining:
             block = original.read(min(65536, remaining))
             if not block:
-                return not kept.read(1)
+                if kept.read(1):
+                    return False
+                os.fsync(kept.fileno())
+                sync_parent(other)
+                return True
             if kept.read(len(block)) != block:
                 return False
             remaining -= len(block)
@@ -353,8 +480,8 @@ def same_bytes(original, info, other):
 def staged_version(original, info, folder, root, always, fresh=False):
     # Prepare an earlier-version copy in a temporary file without mutating
     # existing versions until the caller commits. Yields a zero-arg publisher
-    # (or None). Failures here never stop the save, and exceptions from the
-    # caller's body pass through untouched.
+    # (or None). Ordinary autosaves are best effort. Explicit replacement
+    # and restore promise a version of any board small enough to keep.
     import shutil
     if not folder:
         yield None
@@ -363,6 +490,7 @@ def staged_version(original, info, folder, root, always, fresh=False):
     staged = None
     created_folder = False
     published = False
+    skip = False
     try:
         under(folder, root)
         if not os.path.islink(folder):
@@ -388,11 +516,15 @@ def staged_version(original, info, folder, root, always, fresh=False):
                 names = versions_in(folder)
                 utc = datetime.timezone.utc
                 now = datetime.datetime.now(utc)
-                skip = False
                 if names:
                     newest = parse_version_time(names[-1])
                     if newest is not None:
-                        if not always and 0 <= (now - newest).total_seconds() < VERSION_GAP_SECONDS:
+                        age = (now - newest).total_seconds()
+                        if age < 0 and not always:
+                            # Names stay monotonic after the clock moves back.
+                            # Use the actual write time for the autosave gap.
+                            age = now.timestamp() - os.lstat(os.path.join(folder, names[-1])).st_mtime
+                        if not always and 0 <= age < VERSION_GAP_SECONDS:
                             skip = True
                         elif same_bytes(original, info, os.path.join(folder, names[-1])):
                             skip = True
@@ -402,7 +534,7 @@ def staged_version(original, info, folder, root, always, fresh=False):
                             now = max(now, newest + datetime.timedelta(seconds=1))
                 if not skip:
                     created_folder = not os.path.lexists(folder)
-                    os.makedirs(folder, mode=0o700, exist_ok=True)
+                    ensure_directory(folder)
                     import tempfile
                     fd, staged = tempfile.mkstemp(dir=folder, prefix='.omarchyform-')
                     try:
@@ -410,6 +542,7 @@ def staged_version(original, info, folder, root, always, fresh=False):
                         with os.fdopen(fd, 'wb') as copy:
                             fd = None
                             bounded(original, copy)
+                            sync_file(copy)
                     except (OSError, SystemExit, ValueError, OverflowError):
                         if fd is not None:
                             os.close(fd)
@@ -427,19 +560,12 @@ def staged_version(original, info, folder, root, always, fresh=False):
                         def publish():
                             nonlocal published
                             try:
-                                os.replace(staged, destination)
+                                move_staged(staged, destination)
+                                sync_directory(folder)
                                 published = True
-                                kept = versions_in(folder)
-                                sizes = {name: os.lstat(os.path.join(folder, name)).st_size for name in kept}
-                                total_bytes = sum(sizes.values())
-                                drop = 0
-                                while len(kept) - drop > 1 and (len(kept) - drop > MAX_VERSIONS or total_bytes > MAX_VERSION_BYTES):
-                                    old_name = kept[drop]
-                                    os.unlink(os.path.join(folder, old_name))
-                                    total_bytes -= sizes[old_name]
-                                    drop += 1
-                            except (OSError, SystemExit, ValueError, OverflowError):
-                                pass
+                            except OSError:
+                                if always:
+                                    refuse(11)
                         plan = publish
     except (OSError, SystemExit, ValueError, OverflowError):
         plan = None
@@ -457,7 +583,22 @@ def staged_version(original, info, folder, root, always, fresh=False):
                 pass
             created_folder = False
     try:
+        if always and info is not None and info.st_size <= MAX_BOARD_BYTES and not skip and plan is None:
+            refuse(11)
         yield plan
+        # A failed backup publication may roll the board back. Do not
+        # prune older versions until the whole operation has succeeded.
+        if published and staged is not None:
+            with suppress(OSError, ValueError, OverflowError):
+                kept = versions_in(folder)
+                sizes = {name: os.lstat(os.path.join(folder, name)).st_size for name in kept}
+                total_bytes = sum(sizes.values())
+                drop = 0
+                while len(kept) - drop > 1 and (len(kept) - drop > MAX_VERSIONS or total_bytes > MAX_VERSION_BYTES):
+                    old_name = kept[drop]
+                    os.unlink(os.path.join(folder, old_name))
+                    total_bytes -= sizes[old_name]
+                    drop += 1
     finally:
         if staged is not None:
             try:
@@ -495,6 +636,10 @@ def staged_backup(original, info, backup):
         ready = True
         try:
             bounded(original, saved)
+            sync_file(saved)
+            # Keep a durable name for the backup even during the interval
+            # between the board exchange and rotation of the public .bak.
+            sync_parent(aside)
         except SystemExit:
             ready = False
         finally:
@@ -506,17 +651,18 @@ def keep_backup(original, info, backup):
     with staged_backup(original, info, backup) as aside:
         if aside is not None:
             os.replace(aside, backup)
+            sync_published(backup)
 
 
 def preserve_evicted(staged, evicted, backup, set_keep):
     # Keep an evicted competing entry when rollback after RENAME_EXCHANGE fails
     # or another writer replaced `board`. Never discard it: move it into the
-    # backups directory (O(1) on the same filesystem, or bounded copy across
-    # filesystems), and if even that fails—or if it is not a plain file—leave
-    # `staged` detached on disk.
+    # backups directory on the same filesystem. Across filesystems also
+    # offer a bounded snapshot there, but leave the original detached on
+    # disk for any writer still holding it open.
     set_keep(True)
     if not stat.S_ISREG(evicted.st_mode):
-        return None
+        return staged
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime(VERSION_STAMP)
     backup_dir = os.path.dirname(backup) or '.'
     try:
@@ -526,7 +672,7 @@ def preserve_evicted(staged, evicted, backup, set_keep):
             candidate = backup + suffix
             try:
                 move_staged(staged, candidate)
-                set_keep(False)
+                sync_published(candidate)
                 return candidate
             except FileExistsError:
                 continue
@@ -537,18 +683,22 @@ def preserve_evicted(staged, evicted, backup, set_keep):
                 with original:
                     with temporary_file(backup_dir) as (copy, tmp, _):
                         bounded(original, copy)
+                        sync_file(copy)
                         copy.close()
                         if not same_content_stat(os.fstat(original.fileno()), orig_info):
-                            return None
+                            return staged
                         try:
                             move_staged(tmp, candidate)
-                            set_keep(False)
-                            return candidate
+                            sync_published(candidate, staged)
+                            return staged
                         except FileExistsError:
                             continue
-    except (OSError, SystemExit):
+    except SystemExit as error:
+        if error.code == 12:
+            raise
+    except OSError:
         pass
-    return None
+    return staged
 
 
 def rollback_exchange(staged, board, staged_info, evicted, backup, set_keep):
@@ -556,37 +706,41 @@ def rollback_exchange(staged, board, staged_info, evicted, backup, set_keep):
     # try to swap it back into `board` if our `staged_info` still occupies
     # `board`. Re-verify `staged` afterwards so a third writer who won the
     # rollback nanosecond is preserved too, never unlinked.
-    # Returns (status, current_board_stat) where status is 'restored',
+    # Returns (status, current_board_stat, recovery_path) where status is 'restored',
     # 'superseded' (board moved to another state cleanly), or 'failed'
     # (rollback or stat failed while board state is uncertain/ours).
     try:
         now_at_board = os.lstat(board)
     except FileNotFoundError:
-        preserve_evicted(staged, evicted, backup, set_keep)
-        return 'superseded', None
+        return 'superseded', None, preserve_evicted(staged, evicted, backup, set_keep)
     except OSError:
-        preserve_evicted(staged, evicted, backup, set_keep)
-        return 'failed', None
+        return 'failed', None, preserve_evicted(staged, evicted, backup, set_keep)
     if same_identity(now_at_board, staged_info):
         try:
             exchange_files(staged, board)
         except OSError:
-            preserve_evicted(staged, evicted, backup, set_keep)
-            return 'failed', now_at_board
+            return 'failed', now_at_board, preserve_evicted(staged, evicted, backup, set_keep)
+        sync_published(board, staged)
         try:
             after_rollback = os.lstat(staged)
         except OSError:
             set_keep(True)
-            return 'failed', None
+            return 'failed', None, staged
         if stat.S_ISREG(after_rollback.st_mode) and same_identity(after_rollback, staged_info):
-            set_keep(False)
-            return 'restored', evicted
+            # Even our own staged file briefly had the public board name.
+            # An editor may have opened it before the rollback.
+            try:
+                returned, _ = open_plain(staged)
+                with read_lease(returned):
+                    if same_identity(os.fstat(returned.fileno()), staged_info) and lease_intact(returned):
+                        set_keep(False)
+                        return 'restored', evicted, None
+            except (OSError, SystemExit):
+                pass
         # A third writer replaced `board` right before our rollback exchange;
         # their edit is now at `staged` and must be preserved too.
-        preserve_evicted(staged, after_rollback, backup, set_keep)
-        return 'superseded', evicted
-    preserve_evicted(staged, evicted, backup, set_keep)
-    return 'superseded', now_at_board
+        return 'superseded', evicted, preserve_evicted(staged, after_rollback, backup, set_keep)
+    return 'superseded', now_at_board, preserve_evicted(staged, evicted, backup, set_keep)
 
 
 def replace_board(staged, board, backup, lock, expected, versions, versions_root, always, fresh, set_keep=None):
@@ -619,51 +773,83 @@ def replace_board(staged, board, backup, lock, expected, versions, versions_root
                 refuse(7)
             with staged_backup(original, info, backup) as aside, \
                  staged_version(original, info, versions, versions_root, always, fresh) as publish_version:
-                if original is not None:
-                    original.close()
-                    original = None
-                ensure_unchanged(board, info)
                 if info is None:
+                    ensure_unchanged(board, None)
                     try:
                         move_staged(staged, board)
                     except FileExistsError:
                         ensure_unchanged(board, None)
                         raise
+                    try:
+                        sync_published(board)
+                    finally:
+                        # Even an unconfirmed creation owns the visible name.
+                        if publish_version is not None:
+                            publish_version()
+                            publish_version = None
                 else:
                     if aside is not None:
                         check_backup_target(backup)
-                    set_keep(True)
-                    try:
-                        exchange_files(staged, board)
-                    except FileNotFoundError:
-                        set_keep(False)
-                        sys.stdout.write('')
-                        refuse(7)
-                    except OSError:
-                        # renameat2 returned non-zero, so no swap occurred.
-                        set_keep(False)
-                        raise
-                    evicted = os.lstat(staged)
-                    if not stat.S_ISREG(evicted.st_mode) or not same_identity(evicted, info):
-                        status, current_board = rollback_exchange(
-                            staged, board, staged_info, evicted, backup, set_keep)
-                        if not stat.S_ISREG(evicted.st_mode):
-                            refuse()
-                        if status == 'failed':
-                            refuse(9)
-                        if current_board is not None and not stat.S_ISREG(current_board.st_mode):
-                            refuse()
-                        sys.stdout.write(revision_of(current_board) if current_board is not None else '')
-                        refuse(7)
-                    if aside is not None:
+                    with read_lease(original):
+                        ensure_unchanged(board, info)
+                        if not lease_intact(original):
+                            refuse(6)
+                        set_keep(True)
                         try:
-                            os.replace(aside, backup)
+                            exchange_files(staged, board)
+                        except FileNotFoundError:
+                            set_keep(False)
+                            sys.stdout.write('')
+                            refuse(7)
                         except OSError:
-                            status, _ = rollback_exchange(
-                                staged, board, staged_info, evicted, backup, set_keep)
-                            if status != 'restored':
-                                refuse(9)
+                            # renameat2 returned non-zero, so no swap occurred.
+                            set_keep(False)
                             raise
+                        intact = lease_intact(original)
+                        # Keep a waiting writer blocked until its original
+                        # is back at the public name or safely retained.
+                        try:
+                            evicted = os.lstat(staged)
+                        except OSError:
+                            # The swap already happened. Leave its source detached.
+                            sys.stdout.write(staged)
+                            refuse(9)
+                        if not intact or not stat.S_ISREG(evicted.st_mode) or not same_identity(evicted, info):
+                            status, current_board, recovery = rollback_exchange(
+                                staged, board, staged_info, evicted, backup, set_keep)
+                            unsafe = (not stat.S_ISREG(evicted.st_mode) or
+                                      (current_board is not None and not stat.S_ISREG(current_board.st_mode)))
+                            if status == 'failed' or (unsafe and recovery):
+                                sys.stdout.write(recovery)
+                                refuse(9)
+                            if not intact and status == 'restored':
+                                refuse(6)
+                            if unsafe:
+                                refuse()
+                            sys.stdout.write(revision_of(current_board) if current_board is not None else '')
+                            if recovery:
+                                sys.stdout.write('\n' + recovery)
+                            refuse(7)
+                    try:
+                        # The exchange leaves the old inode at the private
+                        # name. Persist both names before touching the backup.
+                        sync_parent(board)
+                        if always and publish_version is not None:
+                            publish_version()
+                            publish_version = None
+                        if aside is not None:
+                            os.replace(aside, backup)
+                    except (OSError, SystemExit):
+                        status, _, recovery = rollback_exchange(
+                            staged, board, staged_info, evicted, backup, set_keep)
+                        if status != 'restored':
+                            sys.stdout.write(recovery)
+                            refuse(9)
+                        raise
+                    # The backup has already rotated. On a late sync failure
+                    # leave the evicted inode detached for recovery as well.
+                    if aside is not None:
+                        sync_published(backup, staged)
                     set_keep(False)
                 if publish_version is not None:
                     publish_version()
@@ -671,6 +857,25 @@ def replace_board(staged, board, backup, lock, expected, versions, versions_root
         finally:
             if original is not None:
                 original.close()
+
+
+def check_purge(path):
+    # Recovery entries can be inside an older trashed folder, or on a
+    # separately mounted subtree. Refuse the whole purge before deleting
+    # anything, including when a hand-edited index names a park directly.
+    def check(entry):
+        if re.fullmatch(r'\.omarchyform-(?:park-)?[a-z0-9_]{8}', os.path.basename(entry)):
+            sys.stdout.write(entry)
+            refuse(9)
+
+    def unreadable(error):
+        raise error
+
+    check(path)
+    if os.path.isdir(path):
+        for base, dirs, files in os.walk(path, onerror=unreadable):
+            for name in dirs + files:
+                check(os.path.join(base, name))
 
 
 def move_stamp(parked):
@@ -697,6 +902,7 @@ def move_stamp(parked):
 
 
 def publish_parked(parked, new, cross_device):
+    """Return whether the destination is a copy with its own inode."""
     import shutil
     import tempfile
 
@@ -707,34 +913,52 @@ def publish_parked(parked, new, cross_device):
             refuse()
         try:
             os.link(parked, new, follow_symlinks=False)
-            return None
+            return False
         except OSError as error:
             if error.errno != errno.EXDEV:
                 raise
 
     # Only the destination copy is disposable. Once published, a failure to
     # remove its empty stage must not cause rollback or skip the trash index.
+    def copy_file(source, destination):
+        # Keep the writing descriptor until fsync and copy no links. The
+        # metadata pass below catches an edit during the copy.
+        original, _ = open_plain(source)
+        with original, open(destination, 'xb') as copy:
+            shutil.copyfileobj(original, copy)
+            copy.flush()
+            shutil.copystat(source, destination, follow_symlinks=False)
+            sync_file(copy)
+        return destination
+
     before = move_stamp(parked)
     with tempfile.TemporaryDirectory(prefix='.omarchyform-move-', dir=os.path.dirname(new) or '.',
                                      ignore_cleanup_errors=True) as stage:
         copied = os.path.join(stage, 'entry')
         if stat.S_ISDIR(os.lstat(parked).st_mode):
-            shutil.copytree(parked, copied, symlinks=True)
+            shutil.copytree(parked, copied, symlinks=True, copy_function=copy_file)
+            def unreadable(error):
+                raise error
+            for folder, _, _ in os.walk(copied, topdown=False, onerror=unreadable):
+                sync_directory(folder)
         else:
-            shutil.copy2(parked, copied, follow_symlinks=False)
+            copy_file(parked, copied)
         if move_stamp(parked) != before:
             refuse(7)
         move_staged(copied, new)
-    return before
+    return True
 
 
-def move_parked(old, new, cross_device):
-    import shutil
+def move_parked(old, new, source_root, cross_device):
     import tempfile
 
     # The source may be the only copy. Never put it under automatic recursive
     # cleanup, even for an interrupt immediately after the first rename.
-    park = tempfile.mkdtemp(prefix='.omarchyform-park-', dir=os.path.dirname(old) or '.')
+    # Keep recovery paths stable if the containing folder is later renamed
+    # or trashed. A separately mounted subfolder needs its own local park.
+    parent = os.path.dirname(old) or '.'
+    location = source_root if os.stat(source_root).st_dev == os.stat(parent).st_dev else parent
+    park = tempfile.mkdtemp(prefix='.omarchyform-park-', dir=location)
     parked = os.path.join(park, 'entry')
     try:
         if not cross_device:
@@ -743,9 +967,12 @@ def move_parked(old, new, cross_device):
             with temporary_file(park) as (_, probe, _):
                 os.link(probe, parked, follow_symlinks=False)
                 os.unlink(parked)
+        sync_directory(location)
         os.rename(old, parked)
         try:
-            before = publish_parked(parked, new, cross_device)
+            sync_directory(park)
+            sync_directory(parent)
+            copied = publish_parked(parked, new, cross_device)
         except BaseException:
             try:
                 move_staged(parked, old)
@@ -754,22 +981,22 @@ def move_parked(old, new, cross_device):
                 # retained original through the private reply, never stderr.
                 sys.stdout.write(parked)
                 refuse(9)
+            if not sync_move(parked, old):
+                sync_failed(old)
             raise
-        # Publication succeeded, so the index and versions must follow it.
-        # Keep the original if a late edit or I/O error prevents verifying it.
-        if before is not None:
-            try:
-                unchanged = move_stamp(parked) == before
-            except (OSError, SystemExit, RecursionError):
-                unchanged = False
-            if not unchanged:
-                sys.stdout.write(parked)
-                return
-        with suppress(OSError):
-            if stat.S_ISDIR(os.lstat(parked).st_mode):
-                shutil.rmtree(parked)
-            else:
+        # A writer can still edit the original after any final check, even
+        # after we return. Only the hard link shares those edits. On a copy,
+        # report the retained original and let versions and trash follow new.
+        # Past publication an error must not roll back onto the old name.
+        # Keep the original in either case if durability is uncertain.
+        try:
+            sync_parent(new)
+        except OSError:
+            return parked, False
+        if not copied:
+            with suppress(OSError):
                 os.unlink(parked)
+        return (parked if copied else ''), True
     finally:
         # Empty after a successful rollback or a failed initial rename.
         # rmdir cannot remove a parked board if rollback failed.
@@ -787,13 +1014,20 @@ def follow_versions(old, new, root):
             return
         under(old, root)
         under(new, root)
+        # A crash can leave a trashed board with its history still at
+        # the original name. Restoring it must not erase that history.
+        has_history = os.path.isdir(old) and not os.path.islink(old)
+        if not has_history and old.startswith(os.path.join(root, 'trash') + os.sep):
+            return
         if os.path.islink(new) or os.path.isfile(new):
             os.unlink(new)
         elif os.path.isdir(new):
             shutil.rmtree(new)
-        if os.path.isdir(old) and not os.path.islink(old):
+        if has_history:
             parents(new)
             os.rename(old, new)
+            sync_parent(new)
+            sync_parent(old)
     except (OSError, SystemExit):
         pass
 
@@ -813,7 +1047,7 @@ def make_private(folders):
         try:
             if not os.path.isabs(folder) or any(ord(c) < 32 or ord(c) == 127 for c in folder) or os.path.realpath(folder) == home:
                 refuse()
-            os.makedirs(folder, mode=0o700, exist_ok=True)
+            ensure_directory(folder)
             info = os.stat(folder)
             if info.st_uid != uid or not stat.S_ISDIR(info.st_mode):
                 raise PermissionError()
@@ -859,6 +1093,24 @@ def run(op, args, source):
         sys.stdout.write(revision(args[0]))
     elif op == 'read':
         sys.stdout.buffer.write(read_bounded(args[0]))
+    elif op == 'trashscan':
+        # A compact, bounded listing of recoverable trash names. Never
+        # follow a link or descend into a folder, parked original or stage.
+        count = 0
+        with os.scandir(args[0]) as entries:
+            for entry in entries:
+                if not re.fullmatch(r'[0-9]{8}-[0-9]{6}(?:-|~[0-9]*~)[^/\\\x00-\x1f\x7f]+', entry.name):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    kind = 'd'
+                elif entry.is_file(follow_symlinks=False):
+                    kind = 'f'
+                else:
+                    continue
+                count += 1
+                if count > MAX_TRASH_SCAN:
+                    refuse(5)
+                sys.stdout.write(kind + '\t' + entry.name + '\n')
     elif op == 'filesize':
         try:
             info = os.lstat(args[0])
@@ -919,25 +1171,27 @@ def run(op, args, source):
     elif op == 'commit':
         board, backup, lock, expected = args[:4]
         root, backup_root, versions, versions_root, version_mode = (args[4:] + [''] * 5)[:5]
-        under(board, root)
-        under(backup, backup_root)
-        if any(os.path.islink(p) for p in (board, backup, backup + '.tmp')):
-            refuse()
-        parents(board)
-        with temporary_file(os.path.dirname(board) or '.') as (stream, staged, set_keep):
-            # Bound data before allocating or writing beyond the board cap.
-            remaining = MAX_BOARD_BYTES + 1
-            while remaining:
-                block = source.read(min(65536, remaining))
-                if not block:
-                    break
-                stream.write(block)
-                remaining -= len(block)
-            stream.close()
-            if remaining == 0:
-                refuse(5)
-            replace_board(staged, board, backup, lock, expected, versions, versions_root,
-                          version_mode == 'always', version_mode == 'fresh', set_keep)
+        # EOF alone can also mean the producer died mid-write. JSON never
+        # contains a raw NUL. Require one terminator, outside the byte cap,
+        # before creating files or holding up any other library operation.
+        body = source.read(MAX_BOARD_BYTES + 2)
+        if len(body) > MAX_BOARD_BYTES + 1:
+            refuse(5)
+        if len(body) < 2 or not body.endswith(b'\0') or body.count(b'\0') != 1:
+            refuse(2)
+        with history_lock(versions_root):
+            under(board, root)
+            under(backup, backup_root)
+            if any(os.path.islink(p) for p in (board, backup, backup + '.tmp')):
+                refuse()
+            parents(board)
+            with temporary_file(os.path.dirname(board) or '.') as (stream, staged, set_keep):
+                stream.write(memoryview(body)[:-1])
+                del body
+                sync_file(stream)
+                stream.close()
+                replace_board(staged, board, backup, lock, expected, versions, versions_root,
+                              version_mode == 'always', version_mode == 'fresh', set_keep)
     elif op == 'versions':
         # A board's earlier versions, newest first: each one's name and size.
         folder, root = args
@@ -965,55 +1219,70 @@ def run(op, args, source):
         if not os.path.isfile(chosen):
             refuse(8)
         parents(board)
-        with temporary_file(os.path.dirname(board) or '.') as (copy, staged, set_keep):
+        with history_lock(versions_root), temporary_file(os.path.dirname(board) or '.') as (copy, staged, set_keep):
             # Copied first: keeping the board as it is can push the oldest
             # version out, and that may be the one being gone back to.
-            kept, kept_info = open_plain(chosen)
+            kept, kept_info = open_plain(chosen, missing_ok=True)
+            if kept is None:
+                refuse(8)
             with kept:
                 if kept_info.st_size > MAX_BOARD_BYTES:
                     refuse(5)
                 bounded(kept, copy)
                 if not same_content_stat(os.fstat(kept.fileno()), kept_info):
                     refuse(7)
+            sync_file(copy)
             copy.close()
             replace_board(staged, board, backup, lock, expected, versions, versions_root, True, False, set_keep)
     elif op == 'mkdir':
-        os.mkdir(confined(*args), mode=0o700)
+        path = confined(*args)
+        os.mkdir(path, mode=0o700)
+        sync_published(path)
     elif op == 'move':
         source_root, source_name, target_root, target_name = args[:4]
         versions_from, versions_to, versions_root = (args[4:] + [''] * 3)[:3]
-        old = confined(source_root, source_name)
-        new = confined(target_root, target_name)
-        parents(new)
-        try:
-            move_new(old, new)
-        except OSError as error:
-            if error.errno == errno.EXDEV:
-                move_parked(old, new, cross_device=True)
-            elif error.errno in UNSUPPORTED_RENAME and stat.S_ISREG(os.lstat(old).st_mode):
-                move_parked(old, new, cross_device=False)
+        with history_lock(versions_root, exclusive=True):
+            old = confined(source_root, source_name)
+            new = confined(target_root, target_name)
+            parents(new)
+            recovery = ''
+            try:
+                move_new(old, new)
+            except OSError as error:
+                if error.errno == errno.EXDEV:
+                    recovery, durable = move_parked(old, new, source_root, cross_device=True)
+                elif error.errno in UNSUPPORTED_RENAME and stat.S_ISREG(os.lstat(old).st_mode):
+                    recovery, durable = move_parked(old, new, source_root, cross_device=False)
+                else:
+                    raise
             else:
-                raise
-        follow_versions(versions_from, versions_to, versions_root)
+                durable = sync_move(old, new)
+            follow_versions(versions_from, versions_to, versions_root)
+            if not durable:
+                sync_failed(recovery or new)
+            sys.stdout.write(recovery)
     elif op == 'purge':
         import shutil
         root, name = args[:2]
         versions, versions_root = (args[2:] + [''] * 2)[:2]
         if '/' in name:
             refuse()
-        path = confined(root, name)
-        if os.path.isdir(path):
-            shutil.rmtree(path)
-        elif os.path.lexists(path):
-            os.unlink(path)
-        # What is destroyed for good takes its earlier versions with it.
-        try:
-            if versions:
-                under(versions, versions_root)
-                if os.path.isdir(versions) and not os.path.islink(versions):
-                    shutil.rmtree(versions)
-        except (OSError, SystemExit):
-            pass
+        with history_lock(versions_root, exclusive=True):
+            path = confined(root, name)
+            check_purge(path)
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            elif os.path.lexists(path):
+                os.unlink(path)
+            sync_published(path, root)
+            # What is destroyed for good takes its earlier versions with it.
+            try:
+                if versions:
+                    under(versions, versions_root)
+                    if os.path.isdir(versions) and not os.path.islink(versions):
+                        shutil.rmtree(versions)
+            except (OSError, SystemExit):
+                pass
     elif op == 'publish':
         import shutil
         root, name, staged = args[:3]
@@ -1021,48 +1290,52 @@ def run(op, args, source):
         if '/' in name:
             refuse()
         confined(root, name + '.json')
-        original, info = open_plain(staged)
-        with original:
-            if info.st_size > MAX_BOARD_BYTES:
-                refuse(5)
-            os.chmod(staged, 0o600)
-            number = 1
-            while True:
-                candidate = name + (f'-{number}' if number > 1 else '') + '.json'
-                target = os.path.join(root, candidate)
-                try:
-                    os.link(staged, target, follow_symlinks=False)
-                    break
-                except FileExistsError:
-                    number += 1
-                except OSError as error:
-                    if error.errno != errno.EXDEV:
-                        raise
-                    # Staging and boards may live on separate filesystems: copy
-                    # privately beside the destination and rename without overwrite.
-                    with temporary_file(root, '.omarchyform-publish-') as (copy, tmp, _):
-                        original.seek(0)
-                        bounded(original, copy)
-                        copy.close()
-                        os.chmod(tmp, 0o600)
-                        try:
-                            move_staged(tmp, target)
-                            break
-                        except FileExistsError:
-                            number += 1
-        try:
-            os.unlink(staged)
-        except OSError:
-            pass
-        if versions_root:
+        with history_lock(versions_root, exclusive=True):
+            original, info = open_plain(staged)
+            with original:
+                if info.st_size > MAX_BOARD_BYTES:
+                    refuse(5)
+                os.chmod(staged, 0o600)
+                os.fsync(original.fileno())
+                number = 1
+                while True:
+                    candidate = name + (f'-{number}' if number > 1 else '') + '.json'
+                    target = os.path.join(root, candidate)
+                    try:
+                        os.link(staged, target, follow_symlinks=False)
+                        break
+                    except FileExistsError:
+                        number += 1
+                    except OSError as error:
+                        if error.errno != errno.EXDEV:
+                            raise
+                        # Staging and boards may live on separate filesystems: copy
+                        # privately beside the destination and rename without overwrite.
+                        with temporary_file(root, '.omarchyform-publish-') as (copy, tmp, _):
+                            original.seek(0)
+                            bounded(original, copy)
+                            sync_file(copy)
+                            copy.close()
+                            os.chmod(tmp, 0o600)
+                            try:
+                                move_staged(tmp, target)
+                                break
+                            except FileExistsError:
+                                number += 1
             try:
-                stale_versions = os.path.join(versions_root, 'v1', candidate)
-                under(stale_versions, versions_root)
-                if os.path.isdir(stale_versions) and not os.path.islink(stale_versions):
-                    shutil.rmtree(stale_versions)
-            except (OSError, SystemExit):
-                pass
-        sys.stdout.write(candidate)
+                sync_published(target)
+            finally:
+                if versions_root:
+                    try:
+                        stale_versions = os.path.join(versions_root, 'v1', candidate)
+                        under(stale_versions, versions_root)
+                        if os.path.isdir(stale_versions) and not os.path.islink(stale_versions):
+                            shutil.rmtree(stale_versions)
+                    except (OSError, SystemExit):
+                        pass
+            with suppress(OSError):
+                os.unlink(staged)
+            sys.stdout.write(candidate)
     elif op == 'export':
         import shutil
         staged, destination = args[:2]
@@ -1086,8 +1359,10 @@ def run(op, args, source):
         with original:
             with temporary_file(os.path.dirname(destination) or '.', '.omarchyform-export-') as (copy, tmp, _):
                 shutil.copyfileobj(original, copy)
+                sync_file(copy)
                 copy.close()
                 os.replace(tmp, destination)
+                sync_published(destination)
         try:
             os.unlink(staged)
         except OSError:

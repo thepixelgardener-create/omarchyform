@@ -8,6 +8,8 @@ ShellRoot {
   property string dir: Quickshell.env("OMARCHYFORM_TEST_DIR")
   property string path: dir + "/board with ' quotes.json"
   property int stage: 0
+  property string recovery: ""
+  property bool uncertain: false
   function check(condition, message) {
     if (!condition) { console.error("FAIL: " + message); Qt.quit(); throw new Error(message) }
   }
@@ -15,6 +17,8 @@ ShellRoot {
   FileView { id: reader; blockLoading: true; blockAllReads: true; printErrors: false }
   BoardPersistence {
     id: writer
+    onRecovery: function(message) { test.recovery = message }
+    onSyncFailed: test.uncertain = true
     onCompleted: function(path, text) {
       test.check(path === (test.stage === 9 ? test.dir + "/oversize.json" : test.path),
                  "immutable destination: stage " + test.stage + " got " + path + " contents " + text)
@@ -45,8 +49,8 @@ ShellRoot {
         writer.save(test.path, "after rejected targets")
       } else if (test.stage === 10) {
         test.check(text === "after rejected targets", "recovery after the fifo")
-        console.log("PERSISTENCE_TESTS_PASSED")
-        Qt.quit()
+        test.stage = 11
+        writer.save(test.dir + "/late-sync.json", "visible")
       } else test.check(false, "unexpected successful write")
     }
     onFailed: function(message) {
@@ -69,6 +73,19 @@ ShellRoot {
         test.stage = 9
         // One larger than a board may be is replaced, and none of it copied.
         writer.save(test.dir + "/oversize.json", "written over")
+      } else if (test.stage === 11) {
+        test.check(test.uncertain && test.recovery === message, "directory failure must warn of an uncertain save")
+        test.check(message.includes(test.dir + "/late-sync.json"), "the notice tells the user where to look")
+        test.check(test.read(test.dir + "/late-sync.json") === "visible", "keep the published board")
+        test.stage = 12
+        test.uncertain = false
+        writer.save(test.dir + "/rollback.json", "visible")
+      } else if (test.stage === 12) {
+        test.check(test.uncertain && test.recovery === message, "failed rollback leaves the save uncertain")
+        test.check(message.includes("rollback.json.bak.conflict-"), "the notice contains the original path")
+        test.check(test.read(test.dir + "/rollback.json") === "visible", "the unsynced new version is still visible")
+        console.log("PERSISTENCE_TESTS_PASSED")
+        Qt.quit()
       } else test.check(false, message)
     }
   }

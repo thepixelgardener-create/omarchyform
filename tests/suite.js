@@ -867,7 +867,7 @@ function tests(S) {
       eq(S.uniquePath(e, "", name, false), name + ".json", name + " is a free board name")
     }
     const stamped = S.trashFile([], "constructor", "")
-    eq(S.trashFile([{ file: "x" }], "constructor", "1"), "1-constructor", "trash names too")
+    eq(S.trashFile([{ file: "x" }], "constructor", "1"), "1~~constructor", "trash names too")
     ok(typeof stamped === "string")
     eq(S.exportPalette("constructor"), null, "and no palette is called constructor")
   })
@@ -890,6 +890,9 @@ function tests(S) {
     const raw = { version: 1, entries: [
       { file: "a", path: "board.json", dir: false, at: "2026" },
       { file: "b", path: "work", dir: true, at: "2026" },
+      { file: "index.json", path: "another.json" },
+      { file: ".omarchyform-park-12345678", path: "work", dir: true },
+      { file: ".omarchyform-abcdefgh", path: "another.json" },
       { file: "", path: "x" },            // nowhere to restore from
       { path: "y" },                      // no file at all
       { file: "c" },                      // nowhere to restore to
@@ -909,11 +912,23 @@ function tests(S) {
   })
 
   test("trashFile flattens the path and never collides", () => {
-    eq(S.trashFile([], "work/sprint.json", "S"), "S-work__sprint.json", "stamped and flattened")
-    const one = [{ file: "S-a.json", path: "a.json", dir: false, at: "S" }]
-    eq(S.trashFile(one, "a.json", "S"), "S-a.json-2", "a second one in the same second")
-    const two = one.concat([{ file: "S-a.json-2", path: "a.json", dir: false, at: "S" }])
-    eq(S.trashFile(two, "a.json", "S"), "S-a.json-3", "and a third")
+    eq(S.trashFile([], "work/sprint.json", "S"), "S~~work~1sprint.json", "stamped and flattened")
+    const one = [{ file: "S~~a.json", path: "a.json", dir: false, at: "S" }]
+    eq(S.trashFile(one, "a.json", "S"), "S~2~a.json", "a second one in the same second")
+    const two = one.concat([{ file: "S~2~a.json", path: "a.json", dir: false, at: "S" }])
+    eq(S.trashFile(two, "a.json", "S"), "S~3~a.json", "and a third")
+  })
+
+  test("trash after an interrupted move recovers exact names without guessing old ones", () => {
+    const at = "20261216-105100", path = "work__2/notes~1~0-2.json"
+    const file = S.trashFile([], path, at)
+    const legacy = {file: at + "-old__file.json", path: "old/file.json", dir: false, at}
+    const listing = "f\t" + file + "\nf\t" + legacy.file + "\n"
+    const rows = S.recoverTrash([legacy], listing + "d\t" + at + "~~..~1bad\n")
+    eq(rows, [legacy, {file, path, dir: false, at}])
+    eq(S.recoverTrash(rows, listing), rows, "no duplicates")
+    eq(S.recoverTrash([], listing), rows.slice(1), "only new names can supply a missing index entry")
+    eq(S.recoverTrash(rows, ""), [], "hide already restored entries in either format")
   })
 
   test("entries can be removed by file", () => {
@@ -1242,11 +1257,12 @@ function tests(S) {
       saveError: "", trashIndexError: "", diskChanged: false, damaged: false,
       failureText: "", paletteVisible: false, arranging: false, showPinned: false,
       editing: false, linking: false, gluing: false, statusText: "", switching: false,
-      editingLink: false, selectedLink: null
+      editingLink: false, recovery: false, selectedLink: null
     }
     const on = over => S.statusTier(Object.assign({}, quiet, over))
 
     eq(on({}), "hints", "an idle board offers the keys")
+    eq(on({ recovery: true, active: false }), "none", "only the active pane points to recovery notices")
     eq(S.statusTier(undefined), "none", "and nothing at all is nothing")
 
     // What each tier is switched on by, and that each one is reachable: a tier
@@ -1266,11 +1282,11 @@ function tests(S) {
       ["gluing", { gluing: true }],
       ["flash", { statusText: "Copied" }],
       ["switching", { switching: true }],
+      ["recovery", { recovery: true }],
       ["link", { selectedLink: { from: 1, to: 2 } }]
     ]
     for (const [tier, state] of turnsOn) eq(on(state), tier, tier + " on its own")
-    eq(turnsOn.length + 2, S.STATUS_TIERS.length, "every tier is named and reachable")
-    for (const [tier] of turnsOn) ok(S.STATUS_TIERS.indexOf(tier) >= 0, tier + " is in the list")
+    eq(S.STATUS_TIERS, ["none", ...turnsOn.map(([tier]) => tier), "hints"], "every tier is listed in priority order")
 
     // Nothing shows while the line is not on screen, whatever else is true.
     for (const gone of [{ opened: false }, { helpVisible: true }, { browserVisible: true },

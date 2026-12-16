@@ -1450,12 +1450,15 @@ FocusScope {
     // says the next ask closes all the same.
     readonly property string closeAnyway: board.ctl.leaveWarned
       ? " · " + Store.hintMarkup("esc", board.ctl.t("close anyway"), board.ctl.accentMarkup) : ""
+    readonly property string recoveryHint: Store.hintMarkup("b", board.ctl.t("review recovery files"), board.ctl.accentMarkup)
     text:
       status.tier === "saveError" ? Store.escapeMarkup(board.ctl.saveError) + status.closeAnyway
-      : status.tier === "trashIndexError" ? Store.escapeMarkup(board.ctl.library.trashIndexError)
+      : status.tier === "recovery" ? status.recoveryHint
+      : status.tier === "trashIndexError" ? Store.escapeMarkup(board.ctl.library.trashIndexError) + status.closeAnyway
       : status.tier === "conflict"
       ? Store.escapeMarkup(board.ctl.t("%1 changed on disk", board.ctl.boardTitle)) + " · "
         + Store.hintMarkup("ctrl+s", board.ctl.t("choose which version to keep"), board.ctl.accentMarkup)
+        + (board.ctl.library.recoveryMessage ? " · " + status.recoveryHint : "")
         + status.closeAnyway
       : status.tier === "damaged"
       ? Store.escapeMarkup(board.ctl.damageReason !== ""

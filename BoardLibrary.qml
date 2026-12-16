@@ -23,6 +23,8 @@ Item {
   function versionsOf(path) { return library.versionsDir === "" ? "" : library.versionsDir + "/v1/" + path }
   function versionsInTrash(file) { return library.versionsDir === "" ? "" : library.versionsDir + "/trash/" + file }
   required property string trashIndexPath
+  property string indexBackupDir: library.trashDir
+  property string indexLock: library.trashIndexPath + ".lock"
   // BoardFiles.sh, as a path: every change to the library goes through it.
   required property string helperScript
   // The board the keyboard's pane has open. Browsing starts in its folder, and
@@ -41,6 +43,8 @@ Item {
   signal openRequested(string path, bool fresh)
   // An open board was renamed, or a folder it is in was: this is where it is.
   signal openBoardMoved(string from, string to)
+  // The original survived, but neither public name is safe to write to.
+  signal openBoardMoveFailed(string from)
   // A word on the board, for something that finished after the browser had
   // nothing left to say it in.
   signal notice(string message)
@@ -68,6 +72,15 @@ Item {
   property string pendingDelete: ""
   // A line of feedback shown in place of the path, cleared by the next key.
   property string message: ""
+  // Keep distinct notices together until dismissed, including a move and
+  // a subsequent trash-index error. Bound the log for long sessions.
+  property string recoveryMessage: ""
+  property var recoveryHistory: []
+  onRecoveryMessageChanged: {
+    const message = library.recoveryMessage
+    library.recoveryHistory = message ? [message].concat(
+      library.recoveryHistory.filter(function(previous) { return previous !== message })).slice(0, 8) : []
+  }
   // The browser shows the trash instead of the boards while this is on.
   property bool inTrash: false
   property var trashEntries: []
@@ -75,30 +88,72 @@ Item {
   property bool trashIndexLoading: true
   property bool trashIndexNeedsRead: true
   property string trashIndexError: ""
-  readonly property bool busy: mkdirProc.running || moveProc.running || trashProc.running
-    || restoreProc.running || purgeProc.running || library.trashIndexSaving || library.trashIndexLoading
+  readonly property bool changingFiles: mkdirProc.running || moveProc.running || trashProc.running
+    || restoreProc.running || purgeProc.running
+  readonly property bool busy: library.changingFiles || library.trashIndexSaving || library.trashIndexLoading
+
+  // A move and its index write are separate. Retain the one pending
+  // addition or removal through a failed write, and merge it into a fresh
+  // reading on every retry. Never write the browser's stale listing back.
+  property var pendingTrash: null
+  onTrashIndexPathChanged: if (library.trashIndexPath) Qt.callLater(library.refreshTrashIndex)
 
   function refreshTrashIndex() {
-    if (library.trashIndexSaving || (library.trashIndexError !== "" && !library.trashIndexNeedsRead)) return
+    if (!library.trashIndexPath || library.changingFiles || indexRead.running || trashScan.running
+        || library.trashIndexSaving || library.pendingTrash) return
     library.trashIndexLoading = true
     library.trashIndexNeedsRead = true
-    trashIndexFile.reload()
+    indexRead.running = true
   }
 
-  function acceptTrashIndex(raw) {
+  function indexFailed(message) {
+    library.trashIndexError = message || library.t("trash index could not be saved — ctrl+s to retry; keep the board open")
+    library.trashIndexNeedsRead = !library.pendingTrash
     library.trashIndexLoading = false
-    if (library.trashIndexSaving || (library.trashIndexError !== "" && !library.trashIndexNeedsRead)) return
+    library.trashIndexSaving = false
+    library.message = library.trashIndexError
+  }
+
+  function acceptTrashIndex(raw, revision) {
     var parsed = null
     try { parsed = Store.parseJson(raw) } catch (e) {}
     var listed = Store.trashEntriesOf(parsed)
     if (!parsed || (parsed.version !== undefined && parsed.version !== 1) || !Array.isArray(parsed.entries) || listed.length !== parsed.entries.length) {
-      library.trashIndexNeedsRead = true
-      library.trashIndexError = library.t("trash index is invalid — repair index.json, then ctrl+s to reload")
+      library.indexFailed(library.t("trash index is invalid — repair index.json, then ctrl+s to reload"))
       return
     }
+    const change = library.pendingTrash
+    if (change) {
+      const entry = change.entry
+      const matches = listed.filter(function(e) { return e.file === entry.file })
+      // Never remove a different entry under a reused trash name. An
+      // identical addition or an already completed removal needs no write.
+      if (matches.length > 1 || (matches.length && (matches[0].path !== entry.path
+          || matches[0].dir !== entry.dir || matches[0].at !== entry.at))) {
+        library.indexFailed(library.t("trash entry changed — check index.json, then ctrl+s to retry"))
+        return
+      }
+      if (change.add !== (matches.length === 1) || library.indexSyncNeeded) {
+        listed = Store.withoutTrash(listed, entry.file)
+        if (change.add) listed.push(entry)
+        library.trashEntries = listed
+        indexWrite.save(library.trashIndexPath, Store.writeTrash(listed), library.indexBackupDir + "/trash-index.json.bak",
+                        library.trashDir, library.indexBackupDir, library.indexLock, revision)
+        return
+      }
+    }
     library.trashEntries = listed
+    library.indexSaved()
+  }
+
+  function indexSaved() {
+    library.pendingTrash = null
+    library.indexSyncNeeded = false
     library.trashIndexNeedsRead = false
     library.trashIndexError = ""
+    library.trashIndexLoading = library.inTrash
+    if (library.inTrash) trashScan.running = true
+    library.trashIndexSaving = false
   }
 
   function ready() {
@@ -252,16 +307,16 @@ Item {
     if (!e) return
 
     if (library.inTrash) {
-      // Inside the trash there is nowhere further to put something, so this
-      // one really does destroy it.
+      // Purging removes this trash entry and its earlier versions. A
+      // separately retained original may still be receiving edits.
       if (library.pendingDelete !== e.file) {
         library.pendingDelete = e.file
-        library.message = library.t("press x again to destroy %1 for good", Store.baseName(e.path))
+        library.message = library.t("press x again to delete %1 from trash · recovery files stay", Store.baseName(e.path))
         return
       }
       library.pendingDelete = ""
       library.message = ""
-      purgeProc.entryFile = e.file
+      purgeProc.entry = e
       purgeProc.command = library.fileCommand("purge", [library.trashDir, e.file, library.versionsInTrash(e.file), library.versionsDir])
       purgeProc.running = true
       return
@@ -293,25 +348,28 @@ Item {
     if (!library.ready()) return
     var e = library.current()
     if (!e || !library.inTrash) return
-    restoreProc.entryFile = e.file
+    restoreProc.entry = e
     restoreProc.command = library.fileCommand("move", [library.trashDir, e.file, library.boardsDir, e.path,
                                                        library.versionsInTrash(e.file), library.versionsOf(e.path), library.versionsDir])
     restoreProc.running = true
   }
 
-  // A failed rollback or a late edit can leave a private recovery copy.
+  // A failed rollback or a move between filesystems retains the original.
   // The browser may have closed while the helper was running.
   function moveFeedback(code, path, reason) {
     if (code === 0 && !path) return
     var message = reason
-    if (code === 0) message = library.t("moved — check for later edits in %1", path)
+    if (code === 0) message = library.t("moved — original kept at %1", path)
     else if (code === 7) message = library.t("move stopped — the original changed during the copy")
     else if (code === 9 && path) message = library.t("move failed — recover the original from %1", path)
-    if (library.showing) library.message = message
-    else library.notice(message)
+    else if (code === 12) message = library.t("Disk sync failed after a change. Check %1 before closing.", path)
+    if ((code === 0 || code === 9 || code === 12) && path) library.recoveryMessage = message
+    else if (library.showing) library.message = message
+    if (!library.showing) library.notice(message)
   }
 
   function toggleTrash() {
+    if (library.changingFiles) { library.message = library.t("finishing the previous operation…"); return }
     library.inTrash = !library.inTrash
     library.index = 0
     library.query = ""
@@ -321,12 +379,13 @@ Item {
     if (library.inTrash) library.refreshTrashIndex()
   }
 
-  function saveTrashIndex(entries) {
-    library.trashEntries = entries
+  function saveTrashIndex(entry, add) {
+    library.pendingTrash = { entry: entry, add: add }
     library.trashIndexSaving = true
     library.trashIndexNeedsRead = false
+    if (library.message === library.trashIndexError) library.message = ""
     library.trashIndexError = ""
-    trashIndexFile.setText(Store.writeTrash(entries))
+    indexRead.running = true
   }
 
   function key(event) {
@@ -402,7 +461,7 @@ Item {
   function retryTrashIndex() {
     if (library.trashIndexLoading || library.trashIndexSaving || library.trashIndexError === "") return
     if (library.trashIndexNeedsRead) library.refreshTrashIndex()
-    else library.saveTrashIndex(library.trashEntries)
+    else if (library.pendingTrash) library.saveTrashIndex(library.pendingTrash.entry, library.pendingTrash.add)
   }
   // Everything a closed board forgets: the browser comes back shut, on no
   // prompt, search or half-armed delete.
@@ -420,7 +479,9 @@ Item {
 
   BoardProcess {
     id: scanProc
-    command: ["find", library.boardsDir, "-mindepth", "1", "-printf", "%y\\t%P\\n"]
+    // Follow only the library root. Do not descend into parked originals
+    // or partial copies, even when they contain whole trees of boards.
+    command: ["find", "-H", library.boardsDir, "-mindepth", "1", "-regextype", "posix-extended", "-type", "d", "-regex", ".*/[.]omarchyform-(park|move)-[a-z0-9_]{8}", "-prune", "-o", "-printf", "%y\\t%P\\n"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -432,8 +493,10 @@ Item {
 
   BoardFileProcess {
     id: mkdirProc
+    stdout: StdioCollector { id: mkdirResult; waitForEnd: true }
     onExited: function(code) {
-      if (code !== 0) library.message = library.t("could not create that folder")
+      if (code === 12) library.moveFeedback(code, mkdirResult.text, "")
+      else if (code !== 0) library.message = library.t("could not create that folder")
       library.rescan()
     }
   }
@@ -446,16 +509,16 @@ Item {
     onExited: function (code) {
       // Follow every open board, whether it was renamed itself or sits inside
       // a folder that was. The list is read once: following one changes it.
-      if (code === 0) {
+      if (code === 0 || code === 9 || code === 12) {
         var from = moveProc.renamedFrom
         var open = library.openBoards.concat([library.currentBoard])
-        var moved = {}
+        var moved = Object.create(null)
         for (var i = 0; i < open.length; i++) {
+          if (open[i] !== from && open[i].indexOf(from + "/") !== 0) continue
           if (moved[open[i]] === true) continue
           moved[open[i]] = true
-          if (open[i] === from) library.openBoardMoved(from, moveProc.renamedTo)
-          else if (open[i].indexOf(from + "/") === 0)
-            library.openBoardMoved(open[i], moveProc.renamedTo + open[i].slice(from.length))
+          if (code !== 0) library.openBoardMoveFailed(open[i])
+          else library.openBoardMoved(open[i], moveProc.renamedTo + open[i].slice(from.length))
         }
       }
       library.moveFeedback(code, renameRecovery.text, library.t("could not rename that; destination exists or path is unavailable"))
@@ -469,9 +532,7 @@ Item {
     stdout: StdioCollector { id: trashRecovery; waitForEnd: true }
     onExited: function (code) {
       if (code === 0 && trashProc.pendingEntry) {
-        var next = library.trashEntries.slice()
-        next.push(trashProc.pendingEntry)
-        library.saveTrashIndex(next)
+        library.saveTrashIndex(trashProc.pendingEntry, true)
         if (!trashRecovery.text) library.notice(library.t("moved to the trash · t in the browser to get it back"))
       }
       library.moveFeedback(code, trashRecovery.text, library.t("could not move that to the trash"))
@@ -482,50 +543,74 @@ Item {
 
   BoardFileProcess {
     id: restoreProc
-    property string entryFile: ""
+    property var entry: null
     stdout: StdioCollector { id: restoreRecovery; waitForEnd: true }
     onExited: function (code) {
       if (code === 0) {
-        library.saveTrashIndex(Store.withoutTrash(library.trashEntries, restoreProc.entryFile))
+        library.saveTrashIndex(restoreProc.entry, false)
         library.message = library.t("restored")
       }
       library.moveFeedback(code, restoreRecovery.text, library.t("could not restore that; something is in its place"))
-      restoreProc.entryFile = ""
+      restoreProc.entry = null
       library.rescan()
     }
   }
 
   BoardFileProcess {
     id: purgeProc
-    property string entryFile: ""
+    property var entry: null
+    stdout: StdioCollector { id: purgeRecovery; waitForEnd: true }
     onExited: function (code) {
-      if (code === 0) library.saveTrashIndex(Store.withoutTrash(library.trashEntries, purgeProc.entryFile))
+      if (code === 0) library.saveTrashIndex(purgeProc.entry, false)
+      else if (code === 12) library.moveFeedback(code, purgeRecovery.text, "")
+      else if (code === 9 && purgeRecovery.text) {
+        library.recoveryMessage = library.t("deletion stopped — check the recovery files at %1", purgeRecovery.text)
+        if (!library.showing) library.notice(library.recoveryMessage)
+      }
       else library.message = library.t("could not remove that trash entry")
-      purgeProc.entryFile = ""
+      purgeProc.entry = null
     }
   }
 
-  FileView {
-    id: trashIndexFile
-    path: library.trashIndexPath
-    watchChanges: false
-    atomicWrites: true
-    printErrors: false
-    onLoaded: library.acceptTrashIndex(text())
-    onLoadFailed: function(error) {
+  BoardFileProcess {
+    id: trashScan
+    command: library.fileCommand("trashscan", [library.trashDir])
+    stdout: StdioCollector { id: trashFiles; waitForEnd: true }
+    onExited: function(code) {
+      if (library.trashIndexSaving || library.pendingTrash) return
       library.trashIndexLoading = false
-      if (library.trashIndexSaving || !library.trashIndexNeedsRead) return
-      if (error === FileViewError.FileNotFound) {
-        library.trashEntries = []
-        library.trashIndexNeedsRead = false
-        library.trashIndexError = ""
-      } else library.trashIndexError = library.t("trash index could not be read — ctrl+s to retry")
+      if (!library.inTrash) return
+      if (code === 0) library.trashEntries = Store.recoverTrash(library.trashEntries, trashFiles.text)
+      else library.message = library.t("Could not check for unlisted boards in the trash")
+      library.clamp()
     }
-    onSaved: { library.trashIndexSaving = false; library.trashIndexError = "" }
-    onSaveFailed: {
-      library.trashIndexSaving = false
-      library.trashIndexError = library.t("trash index could not be saved — ctrl+s to retry; keep the board open")
-      library.message = library.trashIndexError
+  }
+
+  property bool indexSyncNeeded: false
+  BoardFileProcess {
+    id: indexRead
+    command: library.fileCommand("peek", [library.trashIndexPath, library.trashDir])
+    stdout: StdioCollector { id: indexResult; waitForEnd: true }
+    onExited: function(code) {
+      if (code !== 0) {
+        library.indexFailed(library.pendingTrash ? "" : library.t("trash index could not be read — ctrl+s to retry"))
+        return
+      }
+      const reply = indexResult.text
+      const split = reply.indexOf("\n")
+      if (!reply) library.acceptTrashIndex(Store.writeTrash([]), "")
+      else if (split < 0) library.indexFailed(library.t("trash index could not be read — ctrl+s to retry"))
+      else library.acceptTrashIndex(reply.slice(split + 1), reply.slice(0, split))
     }
+  }
+
+  BoardPersistence {
+    id: indexWrite
+    translator: library.translator
+    onCompleted: library.indexSaved()
+    onStale: library.indexFailed(library.t("trash index changed — ctrl+s to retry"))
+    onFailed: function(message) { library.indexFailed(library.t("trash index could not be saved · %1 — ctrl+s to retry", message)) }
+    onSyncFailed: library.indexSyncNeeded = true
+    onRecovery: function(message) { library.recoveryMessage = message }
   }
 }

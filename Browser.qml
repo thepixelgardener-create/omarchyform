@@ -188,6 +188,28 @@ FocusScope {
         }
       }
 
+      // Filenames can be wider than the panel. Keep the whole recovery
+      // notice readable even if the trash index needs attention too.
+      Flickable {
+        id: recovery
+        visible: recoveryBanner.text !== ""
+        width: parent.width
+        height: Math.min(contentHeight, parent.height / 3)
+        contentWidth: width
+        contentHeight: recoveryBanner.implicitHeight
+        clip: true
+        O.Banner {
+          id: recoveryBanner
+          objectName: "browser-recovery"
+          width: recovery.width
+          height: implicitHeight
+          text: browser.library.recoveryHistory.join("\n\n")
+          onTextChanged: recovery.contentY = 0
+          dismissible: true
+          onDismissed: browser.library.recoveryMessage = ""
+        }
+      }
+
       // The kit's rule under a search line: one pixel of track.
       Rectangle {
         width: parent.width

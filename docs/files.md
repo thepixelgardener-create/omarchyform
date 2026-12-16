@@ -12,7 +12,7 @@
 │       └── project-a.json
 ├── trash/
 │   ├── index.json
-│   └── 20260924-133036-work__sprint.json
+│   └── 20260924-133036~~work~1sprint.json
 ├── images/
 │   └── paste-1758801036123.png
 ├── backups/
@@ -36,9 +36,15 @@ it lives; something in them that belongs to another account is left as it is.
 Each board is plain JSON, written atomically. One generation back is kept in
 `~/.local/share/omarchyform/backups/`, under `v2/`, mirroring the board directory tree — out of the boards tree, which is meant to be browsed, hand-edited
 and committed without `.bak` files in the way. Older flattened backups are
-left untouched; new saves use the mirrored paths to avoid naming collisions. The backup completes before replacement, and saves
-with unchanged contents do not rotate it. Malformed or unsupported board files
-open read-only; no edits or saves are allowed over them. So does a board past
+left untouched. New saves use the mirrored paths to avoid naming collisions.
+A save checks that the writer sent the entire board. A closed pipe alone
+could also mean the writer stopped halfway through. The helper flushes the
+new file and its backup to storage before swapping board
+names. It waits for the directories containing the new board and backup
+before reporting success. If it cannot install the backup, it tries to
+put the old board back. Saves with unchanged contents do not rotate it.
+
+Malformed or unsupported board files open read-only; no edits or saves are allowed over them. So does a board past
 5,000 items, 20,000 connectors or 32 MiB, one past the connector label limits
 below, or one holding a list too long to read safely. Use `validate` to see why.
 Back it up, sync it,
@@ -56,17 +62,52 @@ it when it is renamed, moved or deleted from the board browser; moved by hand,
 they stay behind under the old name, and a new board made under that name
 starts without them.
 
-**Recovering a failed move.** If the board browser cannot put a board or
-folder back, it shows the path to the original. Turn on hidden files in
-your file manager and look for `.omarchyform-park-*/entry` beside the old
-name, or in `trash/` if you were restoring something. These private folders
-stay out of the board browser. Copy `entry` to an unused name under
-`boards/`, adding `.json` for a single board. Open the copy and check it
-before removing the recovery folder. Leave any file at the old name alone.
+**After an interrupted save.** If the application reports a disk sync error,
+keep it open. A file can be visible even when the drive could not confirm
+the write. Save your changes as a copy on reliable storage and check the
+path in the notice. If power failed before a notice could appear, compare
+the board, its backup and any hidden `.omarchyform-*` files in those two
+folders. Open a copy under an unused name before removing any of them.
 
-If the browser says the move completed but asks you to check for later
-edits, compare `entry` with the destination. An editor may have written to
-the original while the move was finishing.
+**After an interrupted move to trash.** Open the trash with `t` in the
+board browser. For new entries the name on disk records the entire original
+path. For example, `20260924-133036~~work~1sprint.json` came from
+`work/sprint.json`. A literal tilde becomes `~0`, a slash becomes `~1`,
+and a number between the first two tildes distinguishes entries created
+during the same second. The browser can restore an entry even if the move
+finished just before a crash and `index.json` still lacks it. If the
+board moved before its versions did, restoring it leaves those versions
+in place under the original name. Older names
+with double underscores still rely on the index. The latest index backup
+lives at `backups/trash-index.json.bak`. If the browser cannot check for
+unlisted boards, inspect `trash/` directly.
+
+**Finding a retained original.** When a move crosses filesystems, the
+destination is a copy. Another editor can still write to the original after
+the move finishes. Omarchyform keeps that original, including every file in
+a moved folder. It also keeps the original if a failed move cannot be undone.
+Press `b` to see the eight most recent recovery notices in the browser.
+They stay there until you dismiss them or the shell exits. If a move stopped
+before the destination appeared, look for the original on the source drive.
+
+1. Finish any writes in other programs. Show hidden files in your file manager.
+   Look for `.omarchyform-park-*/entry` under the source folder, usually
+   `boards/` or, for a restore, `trash/`. On a separately mounted subtree
+   it can be beside the old name.
+2. Compare `entry` with the destination. To open it separately, copy it to
+   an unused name under `boards/`, adding `.json` for a single board.
+   Check the copy before removing anything. Leave any new file at the
+   original name alone.
+3. Remove the hidden recovery folder yourself once you have everything you
+   need. Each cross-filesystem move can leave another full copy. Emptying
+   trash leaves these originals in place. Check hidden files before syncing
+   or committing a boards folder.
+
+A save or restore interrupted by another writer can also leave a recovery
+file. Check the path reported in the browser or CLI. It can be a
+`.bak.conflict-*` file beside the backup, or a hidden `.omarchyform-*` file
+beside the board if the original could not move into backups. A copy in
+backups on a separate filesystem may lack later edits to that hidden file.
 
 Every write to a board goes through one coordinated step: the file is replaced
 under a lock, and only if it is still the version the writer last read. The
@@ -75,7 +116,16 @@ cannot both believe they are updating it — the second one is told. That applie
 to the plugin and to `bin/omarchyform` alike, because both go through the same
 helper. Locks live in `~/.local/share/omarchyform/locks/` and never beside your
 boards. This needs `flock` (util-linux) on the path, alongside the `bash` and
-coreutils the plugin already uses. Older boards are migrated on load: v1 had no ids or
+coreutils the plugin already uses.
+
+Replacing an existing file also needs Linux file leases and atomic exchange
+on its filesystem. Close other programs writing the file and retry. If the
+filesystem cannot grant a lease, save a copy under a new name on a supported
+filesystem. A network mount or a file owned by another user may allow
+creation but refuse the lease needed to replace a file. Even an explicit
+overwrite respects this check.
+
+Older boards are migrated on load: v1 had no ids or
 shapes, v2 stored fixed pastel hexes which are mapped onto theme roles. Version 4 adds
 background pinning, version 5 pasted pictures; older plugin versions open these
 files read-only instead of silently losing that state. The format depends on
@@ -162,7 +212,7 @@ red, and
 |-|-|
 | Keep the version from disk | what is on screen is lost |
 | Save my changes as a copy | both versions survive, the copy under a name of its own |
-| Replace the version on disk | the one it replaces goes to backups, unless it is larger than 32 MB |
+| Replace the version on disk | the old file goes to backups and Earlier versions unless larger than 32 MiB |
 
 Nothing else resolves it. Leaving the board, closing it, renaming it and the
 autosave timer all leave both versions where they are, and switching boards
@@ -172,7 +222,9 @@ choice is worth making rather than leaving.
 The CLI is told the same way. An `apply` whose board changed between being read
 and being written answers `{"ok": false, "error": "… changed since it was read"}`
 and exits 1, leaving the other writer's board alone; `--force` is the explicit
-overwrite, and keeps what it replaced.
+overwrite. For a board larger than 32 MiB, use `apply --out` with a new
+name to keep the original. Overwriting such a file requires `--force` and
+leaves no backup or earlier version of the oversized file.
 
 `render` draws a board to a PNG without the board being open:
 

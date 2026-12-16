@@ -486,24 +486,36 @@ Item {
     versionsDir: root.versionsDir
     translator: boardLanguage
     trashIndexPath: root.storageReady ? root.trashIndexPath : ""
+    indexLock: root.locksDir + "/trash-index.lock"
+    indexBackupDir: root.backupsDir
     helperScript: root.helperScript
     currentBoard: root.activePane.currentBoard
     openBoards: root.documents.map(function (d) { return d.currentBoard })
     boardConflicted: root.documents.some(function (d) { return d.diskChanged })
-    boardSettled: root.documents.every(function (d) { return !d.saving && d.saveError === "" })
+    boardSettled: root.documents.every(function (d) { return !d.saving && !d.opening && !d.pointerOwner && d.saveError === "" })
     onOpenRequested: function (path, fresh) { root.activePane.openBoard(path, fresh) }
+    onOpenBoardMoveFailed: function (from) {
+      const doc = root.documentAt(from)
+      if (doc) doc.moveFailed()
+    }
     onOpenBoardMoved: function (from, to) {
       var doc = root.documentAt(from)
-      if (doc) doc.currentBoard = to
+      if (doc) {
+        doc.loadSerial += 1
+        doc.currentBoard = to
+      }
       root.writeState()
     }
     onNotice: function (message) { root.activePane.flash(message) }
     onClosed: root.activePane.focusKeys()
     // A rename can move any open board, so every one of them is saved first.
     onAboutToRename: {
-      root.activePane.flushSave()
-      for (var i = 0; i < root.documents.length; i++)
-        if (root.documents[i] !== root.activePane.doc) root.documents[i].flushSave()
+      for (let i = 0; i < root.documents.length; i++) {
+        const doc = root.documents[i]
+        if (doc.pointerOwner) doc.pointerOwner.finishPointerEdit(true)
+        if (doc === root.activePane.doc) root.activePane.flushSave()
+        else doc.flushSave()
+      }
     }
   }
   readonly property BoardLibrary library: boardLibrary
@@ -649,6 +661,8 @@ Item {
       var doc = shown[i].doc
       if (doc && (doc.saveError !== "" || doc.diskChanged)) return shown[i]
     }
+    if (root.library.trashIndexSaving || (root.library.trashIndexError && !root.library.trashIndexNeedsRead))
+      return root.activePane
     return null
   }
   // Saved after all, by a retry or a choice: a later failure warns again.
@@ -672,15 +686,16 @@ Item {
       root.activate(unsaved)
       unsaved.helpVisible = false
       if (unsaved.finding) unsaved.endFind()
+      if (root.library.trashIndexSaving) unsaved.flash(root.t("finishing the previous operation…"))
       return false
     }
     root.leaveWarned = false
     // Closing is not a decision either. A board with two versions keeps both —
     // the edits stay in the session, and the question is still there when it
     // comes back — rather than being asked on the way out of the window.
+    root.library.retryTrashIndex()
     for (var d = 0; d < root.documents.length; d++) {
       if (root.documents[d].diskChanged) continue
-      root.library.retryTrashIndex()
       root.documents[d].flushSave()
     }
     root.opened = false

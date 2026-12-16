@@ -72,6 +72,16 @@ try {
     assert.equal(asThePluginWouldLoad(file).items.count, 2, 'and left it alone')
     assert.equal(run('new', file, '--force', '--note', 'one').status, 0, '--force means it')
     assert.equal(asThePluginWouldLoad(file).items.count, 1)
+    const fd = fs.openSync(file, 'a')
+    try {
+      const busy = pipe('[]', 'apply', file, '-', '--force')
+      assert.equal(busy.status, 1)
+      assert.match(busy.out.error, /open for writing/)
+      fs.writeSync(fd, '\n')
+      assert.equal(fs.fstatSync(fd).ino, fs.statSync(file).ino)
+      assert.equal(asThePluginWouldLoad(file + '.bak').items.count, 2)
+    } finally { fs.closeSync(fd) }
+    assert.equal(pipe('[]', 'apply', file, '-').status, 0)
   }
 
   {
@@ -466,8 +476,18 @@ try {
     fs.writeFileSync(heavy, small + ' '.repeat(S.MAX_BOARD_BYTES + 1 - small.length))
     assert.deepEqual(run('validate', heavy).out.warnings, ['it is larger than 32 MB; the board opens read-only until it is smaller'])
     assert.equal(run('render', heavy, path.join(dir, 'heavy.png')).out.error, heavy + ' is larger than 32 MB')
+    const repair = pipe('[]', 'apply', heavy, '-')
+    assert.equal(repair.status, 1)
+    assert.match(repair.out.detail, /--out.*--force/)
+    assert.equal(fs.statSync(heavy).size, S.MAX_BOARD_BYTES + 1)
+    assert.equal(fs.existsSync(heavy + '.bak'), false)
+    const smaller = path.join(dir, 'smaller.json')
+    assert.equal(pipe('[]', 'apply', heavy, '-', '--out', smaller).status, 0)
+    assert.equal(asThePluginWouldLoad(smaller).items.count, 0)
     fs.truncateSync(heavy, S.MAX_BOARD_BYTES)
     assert.deepEqual(run('validate', heavy).out.warnings, [], 'exactly the limit is not')
+    assert.equal(pipe('[]', 'apply', heavy, '-').status, 0)
+    assert.equal(fs.statSync(heavy + '.bak').size, S.MAX_BOARD_BYTES)
   }
 
   {
@@ -503,6 +523,74 @@ try {
     const refused = pipe(JSON.stringify([{ op: 'setTexture', args: [1, 'grid'] }]), 'apply', picture, '-')
     assert.equal(refused.status, 1, 'and so is a picture')
     assert.match(refused.raw, /picture/)
+  }
+
+  {
+    // Fail actual file and directory syncs in the CLI process. Supply the
+    // scene's PNG so publication can also be exercised on CI without Qt.
+    const home = fs.mkdtempSync(path.join(dir, 'sync-'))
+    const share = path.join(home, '.local/share')
+    const file = path.join(share, 'omarchyform/boards/plan.json')
+    const picture = path.join(home, 'plan.png')
+    const sample = path.join(home, 'sample.png')
+    require('./png').write(sample, 5, 5, 0x2266aa)
+    const hook = path.join(home, 'sync.cjs')
+    fs.writeFileSync(hook, `
+      const fs = require('fs'), path = require('path'), cp = require('child_process')
+      const home = process.env.HOME, fault = process.env.SYNC_FAULT
+      const picture = path.join(home, 'plan.png')
+      const spawn = cp.spawnSync, sync = fs.fsyncSync
+      cp.spawnSync = (command, args, options) => {
+        if (command !== 'qs') return spawn(command, args, options)
+        fs.copyFileSync(path.join(home, 'sample.png'), path.join(options.env.OMARCHYFORM_RENDER_DIR, 'out.png'))
+        if (fault === 'raced') fs.writeFileSync(picture, 'other writer')
+        return { status: 0 }
+      }
+      fs.fsyncSync = fd => {
+        const name = fs.readlinkSync('/proc/self/fd/' + fd)
+        const file = fs.fstatSync(fd).isFile()
+        if (fault === 'replaced' && name === picture) {
+          fs.unlinkSync(picture)
+          fs.writeFileSync(picture, 'other writer')
+        }
+        if ((fault === 'ancestor' && name === path.join(home, '.local')) ||
+            (fault === 'directory' && name === home) ||
+            ((fault === 'data' || fault === 'replaced') && file))
+          throw Object.assign(new Error('sync failure'), { code: 'EIO' })
+        sync(fd)
+      }
+    `)
+    function attempt(fault, ...args) {
+      const result = spawnSync(process.execPath, ['--require', hook, cli, ...args],
+        { env: { ...env, HOME: home, SYNC_FAULT: fault }, encoding: 'utf8' })
+      assert.equal(result.status, fault ? 1 : 0, result.stdout + result.stderr)
+      const reply = JSON.parse(result.stdout)
+      assert.equal(reply.ok, !fault)
+      return reply
+    }
+    for (let retry = 0; retry < 2; retry++) {
+      assert.equal(attempt('ancestor', 'new', file).detail, 'EIO')
+      assert.ok(fs.existsSync(path.join(home, '.local')), 'the already synced parent stays')
+      assert.ok(!fs.existsSync(share), 'the next try cannot skip the failed parent sync')
+    }
+    attempt('', 'new', file, '--note', 'one')
+    const render = (fault, ...flags) => attempt(fault, 'render', file, picture, ...flags)
+    render('data')
+    assert.ok(!fs.existsSync(picture), 'a failed first write leaves no partial output')
+    render('replaced')
+    assert.equal(fs.readFileSync(picture, 'utf8'), 'other writer', 'cleanup leaves a replacement alone')
+    fs.unlinkSync(picture)
+    assert.match(render('raced').error, /exists/)
+    render('data', '--force')
+    assert.equal(fs.readFileSync(picture, 'utf8'), 'other writer', 'the old output survives a failed force write')
+    for (const flags of [['--force'], []]) {
+      assert.match(render('directory', ...flags).error, /sync failed after writing/)
+      assert.deepEqual(fs.readFileSync(picture), fs.readFileSync(sample))
+      assert.equal(fs.statSync(picture).mode & 0o777, 0o600)
+      fs.unlinkSync(picture)
+    }
+    assert.deepEqual(fs.readdirSync(home).filter(name => name.startsWith('.omarchyform-')), [])
+    console.log('ok — command line: new library sync retries and PNG write failures preserve existing files')
   }
 
   {

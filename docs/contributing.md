@@ -17,6 +17,16 @@ the CLI to create boards and is not a contribution guide.
   the next file loads, so a pointer gesture begun on the old board cannot
   write. Never combine content from the old board with the new board's path or
   revision. Pending saves must finish before the switch actually begins.
+- A writer can outlive a move or replacement. Never delete the original of
+  a cross-filesystem copy on the strength of a final metadata check. Keep
+  tests that write through an open descriptor after the helper returns.
+- For a replacement, sync the staged data before publication and the
+  affected directories before retiring the old file or reporting success.
+  After a failed sync, distinguish an unchanged destination from a visible
+  change. Exercise both cases in `tests/durability.py`.
+- Every writer sending a `commit` ends the JSON with one raw NUL byte on
+  stdin. Check the complete frame before locking the library. A writer
+  that exits early also closes the pipe.
 - Settings arrive from the bar and from `state.json`, which a hand or a
   half-finished write can leave saying anything. Both go through
   `takeSettings`, which holds each number to `Store.SETTING_RANGES`, the
