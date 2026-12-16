@@ -110,7 +110,7 @@ function makeDocument(workspace, board, Store) {
   const diskPeekBytes = { text: '' }
   let forcedDiskReading = false
   Object.defineProperty(session, 'diskReading', {
-    get: () => forcedDiskReading || diskRead.running || (diskPeek.running && diskPeek.stale) || diskPeek.againStale !== '',
+    get: () => forcedDiskReading || versionSwap.running || diskRead.running || (diskPeek.running && diskPeek.stale) || diskPeek.againStale !== '',
     set: value => { forcedDiskReading = value === true }
   })
   const context = vm.createContext({ doc, session, persistence, Store, versionList, versionSwap,
@@ -348,31 +348,35 @@ function controller() {
   Object.defineProperty(library, 'openBoards', { get: () => workspace.documents.map(d => d.currentBoard) })
   Object.defineProperty(library, 'boardConflicted', { get: () => workspace.documents.some(d => d.diskChanged) })
   Object.defineProperty(library, 'boardSettled', { get: () =>
-    workspace.documents.every(d => !d.saving && d.saveError === '') })
+    workspace.documents.every(d => !d.saving && !d.opening && !d.pointerOwner && d.saveError === '') })
   // The listing, the trash index and the helper's runs; none of them is the
   // subject of these tests, so each is present and inert.
-  const trashIndexFile = { reload() {}, setText() {} }
+  const indexRead = { running: false }, indexWrite = { save() {} }, trashScan = { running: false }
   const inert = () => ({ running: false, command: [] })
   const scanProc = inert(), mkdirProc = inert(), moveProc = inert()
   const trashProc = inert(), restoreProc = inert(), purgeProc = inert()
-  Object.defineProperty(library, 'busy', { get: () => mkdirProc.running || moveProc.running || trashProc.running
-    || restoreProc.running || purgeProc.running || library.trashIndexSaving || library.trashIndexLoading })
+  Object.defineProperty(library, 'changingFiles', { get: () => mkdirProc.running || moveProc.running || trashProc.running
+    || restoreProc.running || purgeProc.running })
+  Object.defineProperty(library, 'busy', { get: () => library.changingFiles || library.trashIndexSaving || library.trashIndexLoading })
   Object.defineProperty(library, 'rows', { get: () => library.inTrash
     ? Store.sortedTrash(library.trashEntries) : Store.filterEntries(library.entries, library.dir, library.query) })
   library.openRequested = (path, fresh) => workspace.activePane.openBoard(path, fresh)
   library.openBoardMoved = (from, to) => {
     const doc = workspace.documentAt(from)
-    if (doc) doc.currentBoard = to
+    if (doc) { doc.loadSerial++; doc.currentBoard = to }
     workspace.writeState()
   }
   library.notice = message => workspace.activePane.flash(message)
   library.closed = () => workspace.activePane.focusKeys()
   library.aboutToRename = () => {
-    workspace.activePane.flushSave()
-    for (const doc of workspace.documents) if (doc !== workspace.activePane.doc) doc.flushSave()
+    for (const doc of workspace.documents) {
+      if (doc.pointerOwner) doc.pointerOwner.finishPointerEdit(true)
+      if (doc === workspace.activePane.doc) workspace.activePane.flushSave()
+      else doc.flushSave()
+    }
   }
   workspace.library = library
-  loadFunctions(library, sources.library, vm.createContext({ library, Store, trashIndexFile,
+  loadFunctions(library, sources.library, vm.createContext({ library, Store, indexRead, indexWrite, trashScan,
     scanProc, mkdirProc, moveProc, trashProc, restoreProc, purgeProc,
     // The one thing the library asks of Qt: the stamp a deleted board is
     // filed under, here always the same moment.
@@ -402,7 +406,7 @@ function controller() {
   exchange.emitCreated = (path, editFirst) => exchangeCreated(path, editFirst)
   return { root: first, second, doc: opened.doc, workspace, session: opened.session, library,
     // The library's helper processes, for what it asks of them.
-    libraryProcs: { moveProc, trashProc, restoreProc, purgeProc },
+    libraryProcs: { moveProc, trashProc, restoreProc, purgeProc, indexRead, indexWrite, trashScan },
     language: boardLanguage,
     items: opened.items, links: opened.links, writes: opened.writes, states, persistence: opened.persistence,
     exchange, store: Store, complete: opened.complete, refuse: opened.refuse,

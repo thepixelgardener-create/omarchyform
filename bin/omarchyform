@@ -37,7 +37,7 @@ const LIBRARY = path.join(process.env.HOME || os.homedir(), ".local/share/omarch
 function helper(verb, args, input) {
   if (args.some(value => typeof value !== "string" || value.includes("\0")))
     return {status: 2, stdout: "", stderr: "Invalid filesystem request"}
-  const out = spawnSync("python3", [HELPER], { encoding: "utf8", input: [verb, String(args.length), ...args].join("\0") + "\0" + (input === undefined ? "" : input) })
+  const out = spawnSync("python3", [HELPER], { encoding: "utf8", input: [verb, String(args.length), ...args].join("\0") + "\0" + (input === undefined ? "" : input) + (verb === "commit" ? "\0" : "") })
   // Without Python every read and write would fail later as "cannot write";
   // say what is missing instead, still as JSON.
   if (out.error && out.error.code === "ENOENT")
@@ -228,12 +228,15 @@ function writeBoard(board, file, expected, dryRun = false, fresh = false) {
   const boardRoot = versions ? path.join(LIBRARY, "boards") : ""
   const backupRoot = versions ? path.join(LIBRARY, "backups") : ""
   const versionsRoot = versions ? path.join(LIBRARY, "versions") : ""
-  for (const dir of [boardRoot, backupRoot, versionsRoot])
-    if (dir) fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  try {
+    for (const dir of [boardRoot, backupRoot, versionsRoot]) if (dir) ensureDirectory(dir)
+  } catch (error) { die("cannot prepare the board library", error.code || String(error)) }
   const effectiveExpected = expected === undefined ? "-" : expected
   const written = helper("commit",
     [target, aside(target, "backup"), aside(target, "lock"), effectiveExpected,
      boardRoot, backupRoot, versions, versionsRoot, fresh ? "fresh" : "spaced"], text)
+  if (written.status === 7 && written.stdout.includes("\n"))
+    die(file + " changed during write", "check the recovery file at " + written.stdout.slice(written.stdout.indexOf("\n") + 1))
   if (written.status === 7)
     die(effectiveExpected === "" ? file + " already exists" : file + " changed since it was read",
       effectiveExpected === "" ? "pass --force to replace it"
@@ -241,11 +244,44 @@ function writeBoard(board, file, expected, dryRun = false, fresh = false) {
         : "another writer got there first; read it again, or pass --force")
   if (written.status === 5)
     die(file + " would be " + S.TOO_LARGE, "the board opens no larger than that; nothing was written")
+  if (written.status === 6)
+    die(file + " is open for writing", "close the other writer and retry")
+  if (written.status === 10)
+    die("cannot safely replace " + file, "could not get a file lease")
+  if (written.status === 12)
+    die("disk sync failed after a change to " + file, "check " + written.stdout + " before retrying")
   if (written.status === 9)
-    die(file + " changed during write and rollback failed", "the competing version was preserved; check backups before retrying")
+    die(file + " changed during write and rollback failed", "check the recovery file at " + written.stdout)
   if (written.status !== 0)
     die("cannot write " + file, (written.stderr || "").trim() || "exit " + written.status)
   return bytes
+}
+
+function syncDirectory(directory) {
+  const fd = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY)
+  try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+}
+
+// As in BoardFiles.ensure_directory, persist each new name before creating
+// its children. A retry must not skip the sync that just failed.
+function ensureDirectory(directory) {
+  const missing = []
+  for (let dir = directory; !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory(); dir = path.dirname(dir))
+    missing.push(dir)
+  for (const child of missing.reverse()) {
+    let created = false
+    try {
+      fs.mkdirSync(child, { mode: 0o700 })
+      created = true
+    } catch (error) {
+      if (error.code !== "EEXIST" || !fs.statSync(child).isDirectory()) throw error
+    }
+    try { syncDirectory(path.dirname(child)) }
+    catch (error) {
+      if (created) try { fs.rmdirSync(child) } catch { /* leave anything added meanwhile */ }
+      throw error
+    }
+  }
 }
 
 function rowOf(board, id) {
@@ -555,6 +591,8 @@ function verbApply(args) {
   const force = opts.has("--force")
   const expected = force ? "-" : (sameFile ? board.revision : "")
   const dryRun = opts.has("--dry-run")
+  if (sameFile && !force && !dryRun && S.revisionBytes(board.revision) > S.MAX_BOARD_BYTES)
+    die(file + " is too large to back up", "use --out to keep the original, or --force to replace it without a backup")
   const bytes = writeBoard(board, out, expected, dryRun, !sameFile && !force)
   answer({ ok: true, file: dryRun ? file : out, ...(dryRun ? { dryRun } : { bytes }),
     applied: results, items: board.items.count, links: board.links.count })
@@ -640,6 +678,35 @@ function pngSize(file) {
   return { width: head.readUInt32BE(16), height: head.readUInt32BE(20) }
 }
 
+// Claim a new picture exclusively, even if another output appeared while
+// drawing. With --force, keep the old file until the new bytes are synced.
+function publishPicture(drawn, target, force) {
+  const destination = force ? path.join(path.dirname(target), ".omarchyform-render-" + require("crypto").randomUUID()) : target
+  const output = fs.openSync(destination, "wx", 0o600)
+  let created
+  try {
+    try {
+      created = fs.fstatSync(output, { bigint: true })
+      const input = fs.openSync(drawn, "r")
+      try {
+        const buffer = Buffer.allocUnsafe(65536)
+        let count
+        while ((count = fs.readSync(input, buffer, 0, buffer.length, null)) > 0)
+          fs.writeFileSync(output, buffer.subarray(0, count))
+      } finally { fs.closeSync(input) }
+      fs.fsyncSync(output)
+    } finally { fs.closeSync(output) }
+    if (force) fs.renameSync(destination, target)
+  } catch (error) {
+    // The failed copy may already have been replaced by another writer.
+    try {
+      const current = fs.lstatSync(destination, { bigint: true })
+      if (created && current.dev === created.dev && current.ino === created.ino) fs.unlinkSync(destination)
+    } catch { /* keep the original error */ }
+    throw error
+  }
+}
+
 function verbRender(args) {
   const file = args[0]
   const out = args[1]
@@ -721,27 +788,13 @@ function verbRender(args) {
       failed = ["the picture could not be drawn",
                 (run.stderr || run.stdout || "").trim().split("\n").slice(-3).join("\n") || "exit " + run.status]
     else {
-      // Put in place in one step that never follows a link. Without --force
-      // it is made only if nothing is there, even something that appeared
-      // while the picture was drawn; with it, a copy beside the target is
-      // renamed over it, which replaces a name rather than writing into
-      // whatever the name leads to.
       try {
-        fs.chmodSync(drawn, 0o600)
-        if (!force) fs.copyFileSync(drawn, target, fs.constants.COPYFILE_EXCL)
-        else {
-          const beside = path.join(path.dirname(target), "." + path.basename(target) + ".omarchyform-" + process.pid + "-" + Date.now())
-          let created = false
-          try {
-            fs.copyFileSync(drawn, beside, fs.constants.COPYFILE_EXCL)
-            created = true
-            fs.renameSync(beside, target)
-            created = false
-          } finally { if (created) fs.rmSync(beside, { force: true }) }
-        }
+        publishPicture(drawn, target, force)
+        try { syncDirectory(path.dirname(target)) }
+        catch { failed = ["disk sync failed after writing " + out, "check the picture before retrying"] }
       } catch (error) {
         failed = error.code === "EEXIST" ? [out + " exists", "it appeared while the picture was drawn; pass --force to write over it"]
-                                         : ["cannot write " + out, error.message]
+                                         : ["cannot write " + out, error.code || String(error)]
       }
     }
   } finally {

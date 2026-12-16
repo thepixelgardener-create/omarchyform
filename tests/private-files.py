@@ -4,6 +4,7 @@ import errno
 import fcntl
 import importlib.util
 import io
+import mmap
 import os
 import shutil
 import socket
@@ -18,8 +19,12 @@ from unittest.mock import patch
 HELPER = Path(__file__).resolve().parent.parent / 'BoardFiles.py'
 
 
+def payload(op, body):
+    return body + b'\0' if op == 'commit' else body
+
+
 def message(op, args, body=b''):
-    return ('\0'.join([op, str(len(args)), *map(str, args)]) + '\0').encode() + body
+    return ('\0'.join([op, str(len(args)), *map(str, args)]) + '\0').encode() + payload(op, body)
 
 
 def run(op, args, body=b''):
@@ -68,6 +73,33 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     assert backup.read_bytes() == body
     stale = run('commit', [board, backup, lock, old_revision.decode(), boards, backups], b'wrong')
     assert stale.returncode == 7 and board.read_bytes() == b'new' and backup.read_bytes() == body
+
+    # EOF can mean the producer died after sending the header or a prefix
+    # of the board. Even a parseable prefix needs the explicit end marker.
+    history = root / 'framed-versions'
+    kept = history / 'v1' / board.name
+    kept.mkdir(parents=True)
+    earlier = kept / '20200101-000000.json'
+    earlier.write_bytes(b'earlier')
+    header = message('commit', [*args, kept, history, 'always'])[:-1]
+    with lock.open('rb') as held:
+        history_fd = os.open(history, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            # A stalled producer must not own either lock. A malformed
+            # frame must therefore fail even while both locks are held.
+            fcntl.flock(held, fcntl.LOCK_EX)
+            fcntl.flock(history_fd, fcntl.LOCK_EX)
+            for partial in (b'', b'\0', b'{"items":[', b'{}', b'{}\0more\0', b'{}\0\0',
+                            b' ' * 65535 + b'\0x\0'):
+                failed = subprocess.run(['python3', str(HELPER)], input=header + partial,
+                                        capture_output=True, timeout=5)
+                assert failed.returncode == 2 and not failed.stdout
+                assert board.read_bytes() == b'new' and backup.read_bytes() == body
+                assert list(kept.iterdir()) == [earlier] and earlier.read_bytes() == b'earlier'
+                assert not list(boards.glob('.omarchyform-*')) and not list(backups.glob('.omarchyform-*'))
+        finally:
+            os.close(history_fd)
+
     renamed = canary + '-renamed.json'
     assert run('move', [boards, board.name, boards, renamed]).returncode == 0
     collision = boards / 'taken.json'
@@ -94,10 +126,18 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
         native_move(old, new)
     helper.move_new = crossing
     (boards / 'cross.json').write_bytes(b'across')
-    helper.run('move', [str(boards), 'cross.json', str(backups), 'cross.json'], None)
+    with (boards / 'cross.json').open('ab', buffering=0) as writer, patch.object(sys, 'stdout', io.StringIO()) as reply:
+        helper.run('move', [str(boards), 'cross.json', str(backups), 'cross.json'], None)
+        # A writer may finish even after the helper returns. Only retaining
+        # the actual source, not a second snapshot, can preserve this write.
+        writer.write(b'-late')
+        recovery = Path(reply.getvalue())
+        assert recovery.name == 'entry' and recovery.parent.parent == boards, 'missing recovery path'
+        assert os.path.samefile(writer.fileno(), recovery)
+    assert recovery.read_bytes() == b'across-late'
+    assert stat.S_IMODE(recovery.parent.stat().st_mode) == 0o700
     assert (backups / 'cross.json').read_bytes() == b'across'
     assert not (boards / 'cross.json').exists()
-    assert not list(boards.glob('.omarchyform-park-*'))
     assert not list(backups.glob('.omarchyform-move-*'))
     (boards / 'cross.json').write_bytes(b'preserved')
     try:
@@ -109,7 +149,9 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
         helper.move_new = native_move
     assert (boards / 'cross.json').read_bytes() == b'preserved'
     assert (backups / 'cross.json').read_bytes() == b'across'
-    assert not list(boards.glob('.omarchyform-park-*'))
+    assert list(boards.glob('.omarchyform-park-*')) == [recovery.parent]
+    assert recovery.read_bytes() == b'across-late'
+    shutil.rmtree(recovery.parent)
     assert not list(backups.glob('.omarchyform-move-*'))
     for malformed in [b'commit\0', b'commit\0' + b'9999\0', b'commit\0' + b'1\0' + b'x' * 65536]:
         result = subprocess.run(['python3', str(HELPER)], input=malformed, capture_output=True, timeout=5)
@@ -392,7 +434,7 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
         helper.sys.stdout = captured
         code = 0
         try:
-            helper.run(op, [str(a) for a in op_args], io.BytesIO(body))
+            helper.run(op, [str(a) for a in op_args], io.BytesIO(payload(op, body)))
         except SystemExit as stop:
             code = stop.code
         finally:
@@ -519,6 +561,65 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     assert race_backup.read_bytes() == b'keep-bak'
     assert sorted(p.name for p in race_versions.iterdir()) == ['20200101-000000.json']
 
+    # An external writer can keep its descriptor past a successful swap.
+    # Refuse even a forced replacement before changing anything on disk.
+    for action, expected in [('commit', 'match'), ('commit', '-'), ('restore', 'match')]:
+        race_board.write_bytes(b'current')
+        exp = helper.revision(str(race_board)) if expected == 'match' else '-'
+        request = ([race_board, race_backup, race_lock, exp, boards, backups, race_versions, versions_root, 'always']
+                   if action == 'commit' else
+                   [race_board, race_versions, '20200101-000000.json', race_backup, race_lock, exp,
+                    boards, backups, versions_root])
+        with race_board.open('ab', buffering=0) as writer:
+            result = run(action, request, b'new')
+            writer.write(b'-late')
+        assert race_board.read_bytes() == b'current-late', 'a writer lost its open board'
+        assert result.returncode == 6 and not result.stdout
+        assert race_backup.read_bytes() == b'keep-bak'
+        assert sorted(p.name for p in race_versions.iterdir()) == ['20200101-000000.json']
+        assert not list(boards.glob('.omarchyform-*')) and not list(backups.glob('.omarchyform-*'))
+        assert_lock_free(race_lock)
+
+    # A writable mapping can outlive the stream that created it.
+    with race_board.open('r+b') as handle:
+        mapped = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_WRITE)
+    with mapped:
+        result = run('commit', [race_board, race_backup, race_lock, '-', boards, backups], b'new')
+        mapped[0:1] = b'C'
+    assert result.returncode == 6 and race_board.read_bytes() == b'Current-late'
+    race_board.write_bytes(b'current-late')
+
+    # Unsupported leases must not revert to a metadata-only check.
+    with patch.object(fcntl, 'fcntl', side_effect=OSError(errno.EINVAL, 'no leases')):
+        code, _, _ = run_in_process('commit', [race_board, race_backup, race_lock, '-', boards, backups], b'new')
+    assert code == 10 and race_board.read_bytes() == b'current-late' and race_backup.read_bytes() == b'keep-bak'
+
+    # The required version must be staged before touching the board.
+    native_mkstemp = tempfile.mkstemp
+    def full_history(*args, **kwargs):
+        if Path(kwargs['dir']) == race_versions:
+            raise OSError(errno.ENOSPC, 'version staging failed')
+        return native_mkstemp(*args, **kwargs)
+
+    with patch.object(tempfile, 'mkstemp', full_history):
+        code, _, _ = run_in_process('commit', [
+            race_board, race_backup, race_lock, '-', boards, backups, race_versions, versions_root, 'always'], b'new')
+    assert code == 11 and race_board.read_bytes() == b'current-late' and race_backup.read_bytes() == b'keep-bak'
+
+    # If publishing the promised version fails after the swap, restore the
+    # original board and keep both the existing backup and older versions.
+    def reject_version(old, new):
+        if Path(new).parent == race_versions:
+            raise OSError(errno.ENOSPC, 'version publication failed')
+        native_move(old, new)
+    with patch.object(helper, 'move_new', reject_version):
+        code, _, _ = run_in_process('restore', [
+            race_board, race_versions, '20200101-000000.json', race_backup, race_lock,
+            helper.revision(str(race_board)), boards, backups, versions_root])
+    assert code == 11 and race_board.read_bytes() == b'current-late'
+    assert race_backup.read_bytes() == b'keep-bak'
+    assert [p.name for p in race_versions.iterdir()] == ['20200101-000000.json']
+
     # 7. peek aborts with 7 if the file is modified in-place mid-read,
     #    but succeeds with untorn bytes if atomically replaced (only ctime bumps).
     race_board.write_bytes(b'before-peek')
@@ -543,6 +644,23 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     race_backup.write_bytes(b'base-bak')
     exp = helper.revision(str(race_board))
     native_exchange = helper.exchange_files
+    # A writer trying to open the board during the swap breaks the lease.
+    # The helper must survive SIGIO, roll back and leave the backup alone.
+    def break_lease(src, dst):
+        helper.exchange_files = native_exchange  # Let the rollback run normally.
+        try:
+            fd = os.open(dst, os.O_WRONLY | os.O_NONBLOCK)
+        except BlockingIOError:
+            pass
+        else:
+            os.close(fd)
+            raise AssertionError('open for writing was not excluded')
+        native_exchange(src, dst)
+    with patch.object(helper, 'exchange_files', break_lease):
+        code, _, _ = run_in_process('commit', [race_board, race_backup, race_lock, exp, boards, backups], b'new')
+    assert code == 6 and race_board.read_bytes() == b'base-v1' and race_backup.read_bytes() == b'base-bak'
+    assert not list(boards.glob('.omarchyform-*'))
+
     post_replace_done = [False]
     def edit_after_exchange(src, dst):
         native_exchange(src, dst)
@@ -700,6 +818,31 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     assert len(conflicts) == 1 and conflicts[0].read_bytes() == b'evicted-must-survive'
     assert not list(boards.glob('.omarchyform-*'))
 
+    # A conflict backup on another filesystem is only a snapshot. The
+    # competing editor may still hold the original after rollback fails.
+    remote_backup = backups / 'remote.bak'
+    remote_board = boards / 'remote.json'
+    remote_board.write_bytes(b'initial')
+    competing = boards / 'competing.json'
+    competing.write_bytes(b'other writer')
+    exchange_count[0] = 0
+    def cross_backup(old, new):
+        if Path(old).parent == boards and Path(new).parent == backups:
+            raise OSError(errno.EXDEV, 'cross-device backup')
+        native_move(old, new)
+    with competing.open('ab', buffering=0) as writer, patch.object(helper, 'move_new', cross_backup), \
+            patch.object(helper, 'exchange_files', fail_second_exchange):
+        code, reply, _ = run_in_process(
+            'commit', [remote_board, remote_backup, race_lock, '-', boards, backups], b'published',
+            on_after_check=lambda n: competing.rename(remote_board))
+        assert code == 9 and remote_board.read_bytes() == b'published'
+        writer.write(b'-late')
+    snapshot, = backups.glob('remote.bak.conflict-*')
+    assert snapshot.read_bytes() == b'other writer'
+    recovered, = boards.glob('.omarchyform-*')
+    assert Path(reply) == recovered and recovered.read_bytes() == b'other writer-late'
+    recovered.unlink()
+
     # 13. When rollback fails AND backups/ is unwritable, the evicted competing
     #     board stays detached on disk rather than being unlinked by temp cleanup.
     ro_backups = root / 'ro-backups'
@@ -757,11 +900,12 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
         )
     finally:
         helper.exchange_files = native_exchange
-    assert code == 7 and out == helper.revision(str(w3_board))
+    assert code == 7 and out.split('\n')[0] == helper.revision(str(w3_board))
     assert w3_board.read_bytes() == b'third-writer-edit'
     assert w3_backup.read_bytes() == b'v0-bak'
     w3_conflicts = sorted(backups.glob('third-writer.bak.conflict-*'))
     assert len(w3_conflicts) == 1 and w3_conflicts[0].read_bytes() == b'second-writer-edit'
+    assert out.split('\n')[1] == str(w3_conflicts[0])
 
     # 15. Third writer replaces `board` in the nanosecond right BEFORE the
     #     rollback RENAME_EXCHANGE: rollback restores 2nd writer to `board` and
@@ -787,11 +931,28 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
         )
     finally:
         helper.exchange_files = native_exchange
-    assert code == 7 and out == helper.revision(str(rb3_board))
+    assert code == 7 and out.split('\n')[0] == helper.revision(str(rb3_board))
     assert rb3_board.read_bytes() == b'second-writer-restored'
     assert rb3_backup.read_bytes() == b'v0-bak'
     rb3_conflicts = sorted(backups.glob('rollback-third.bak.conflict-*'))
     assert len(rb3_conflicts) == 1 and rb3_conflicts[0].read_bytes() == b'third-writer-during-rollback'
+    assert out.split('\n')[1] == str(rb3_conflicts[0])
+
+    # A writer can open our short-lived replacement just before it is
+    # swapped back. The recovered board must follow that file descriptor.
+    opened = []
+    def open_after_swap(src, dst):
+        native_exchange(src, dst)
+        if not opened:
+            opened.append(open(dst, 'ab', buffering=0))
+    with patch.object(helper, 'exchange_files', open_after_swap):
+        code, _, _ = run_in_process(
+            'commit', [rb3_board, rb3_backup, race_lock, '-', boards, backups], b'short-lived',
+            on_after_check=lambda n: atomic_replace(rb3_board, b'restored'))
+    with opened[0] as writer:
+        writer.write(b'-late')
+    assert code == 7 and rb3_board.read_bytes() == b'restored'
+    assert any(p.read_bytes() == b'short-lived-late' for p in backups.glob('rollback-third.bak.conflict-*'))
 
     # 16. EIO on lstat(board) inside rollback_exchange fails closed with exit 9
     #     (never exit 7 with empty revision) and preserves the evicted board.
@@ -820,10 +981,11 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     finally:
         helper.exchange_files = native_exchange
         helper.os.lstat = native_lstat
-    assert code == 9 and out == '', f'lstat EIO must exit 9 with empty stdout, got {code} {out!r}'
+    assert code == 9, f'lstat EIO must exit 9, got {code} {out!r}'
     assert eio_board.read_bytes() == b'our-write-eio'
     eio_conflicts = sorted(backups.glob('rollback-eio.bak.conflict-*'))
     assert len(eio_conflicts) == 1 and eio_conflicts[0].read_bytes() == b'evicted-on-eio'
+    assert Path(out) == eio_conflicts[0]
 
     # 17. KeyboardInterrupt arriving right after exchange_files swaps does NOT
     #     let temporary-file cleanup unlink the evicted competing board.
@@ -897,11 +1059,11 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     folder.mkdir()
     (folder / 'nested.json').write_bytes(b'only nested copy')
     def short_copy(old, new, **kwargs):
-        Path(new).write_bytes(b'partial')
+        new.write(b'partial')
         raise OSError(errno.ENOSPC, 'injected copy failure')
     def fail_put_back():
         raise OSError(errno.EIO, 'injected rollback failure')
-    with patch.object(shutil, 'copyfile', short_copy):
+    with patch.object(shutil, 'copyfileobj', short_copy):
         kept = failed_move(folder, restored, fail_put_back)
     assert (kept / 'nested.json').read_bytes() == b'only nested copy'
     assert not folder.exists() and not restored.exists()
@@ -913,11 +1075,11 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     tree.mkdir()
     for name in ('one.json', 'two.json'):
         (tree / name).write_bytes(b'current')
-    native_copy = shutil.copyfile
+    native_copy = shutil.copyfileobj
     copied = []
     def copy_then_edit(old, new, **kwargs):
         result = native_copy(old, new, **kwargs)
-        copied.append(Path(old).name)
+        copied.append(Path(new.name).name)
         if len(copied) == 2:
             writers[copied[0]].write(b'-edited')
         return result
@@ -927,7 +1089,7 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
         native_move(old, new)
     with (tree / 'one.json').open('ab', buffering=0) as one, (tree / 'two.json').open('ab', buffering=0) as two:
         writers = {'one.json': one, 'two.json': two}
-        with patch.object(helper, 'move_new', cross_tree), patch.object(shutil, 'copyfile', copy_then_edit):
+        with patch.object(helper, 'move_new', cross_tree), patch.object(shutil, 'copyfileobj', copy_then_edit):
             code, _, _ = run_in_process('move', [boards, 'work', trash, 'work'])
     assert code == 7 and (tree / copied[0]).read_bytes() == b'current-edited'
     assert not (trash / 'work').exists() and not list(trash.glob('.omarchyform-move-*'))
@@ -944,6 +1106,56 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
             code, out, _ = run_in_process('move', [boards, source.name, trash, 'late.json'])
     assert code == 0 and not source.exists() and (trash / 'late.json').read_bytes() == b'published'
     assert Path(out).read_bytes() == b'published-then-edited'
+
+    # Even a clean folder copy must retain every original. Its versions
+    # follow the published folder, including when a later write lands.
+    history = histories[boards] / 'work' / 'one.json'
+    history.mkdir(parents=True)
+    (history / '20200101-000000.json').write_bytes(b'earlier')
+    destination = histories[trash] / 'work'
+    initial = (tree / 'one.json').read_bytes()
+    with (tree / 'one.json').open('ab', buffering=0) as writer, patch.object(helper, 'move_new', cross_tree):
+        code, out, _ = run_in_process('move', [boards, 'work', trash, 'work',
+                                                history.parent, destination, versions_root])
+        assert code == 0 and out and not tree.exists()
+        writer.write(b'-later')
+    assert (Path(out) / 'one.json').read_bytes() == initial + b'-later'
+    assert (trash / 'work' / 'one.json').read_bytes() == initial
+    assert (destination / 'one.json' / '20200101-000000.json').read_bytes() == b'earlier'
+    assert not history.parent.exists() and not list(trash.glob('.omarchyform-move-*'))
+
+    # A later rename, trash and purge of the containing folder cannot take
+    # the recovery file with it. An unsupported rename can also lead to a
+    # cross-device copy when the attempted hard link returns EXDEV.
+    parent = boards / 'parent'
+    parent.mkdir()
+    nested = parent / 'nested.json'
+    nested.write_bytes(b'original')
+    def unsupported_nested(old, new):
+        if old == str(nested):
+            raise OSError(errno.EINVAL, 'rename flags unavailable')
+        native_move(old, new)
+    def cross_link(old, new, **kwargs):
+        if new == str(trash / 'nested.json'):
+            raise OSError(errno.EXDEV, 'cross-device link')
+        native_link(old, new, **kwargs)
+    with patch.object(helper, 'move_new', unsupported_nested), patch.object(os, 'link', cross_link):
+        code, out, _ = run_in_process('move', [boards, 'parent/nested.json', trash, 'nested.json'])
+    assert code == 0 and out and not nested.exists()
+    assert run('move', [boards, 'parent', trash, 'parent']).returncode == 0
+    assert run('purge', [trash, 'parent']).returncode == 0
+    assert Path(out).read_bytes() == b'original'
+
+    # Recovery folders left by older versions or on a nested mount stay
+    # protected even when the trash entry is a parent of the hidden folder.
+    older = trash / 'earlier' / 'nested' / '.omarchyform-park-abc123_4'
+    older.mkdir(parents=True)
+    (older / 'entry').write_bytes(b'only copy')
+    (trash / 'earlier' / 'other.json').write_bytes(b'other')
+    result = run('purge', [trash, 'earlier'])
+    assert result.returncode == 9 and result.stdout.decode() == str(older)
+    assert (older / 'entry').read_bytes() == b'only copy'
+    assert (trash / 'earlier' / 'other.json').read_bytes() == b'other'
 
     # 20. An interrupt just after the source rename can arrive before the
     # copy even starts. Cleanup must leave the original somewhere recoverable.
@@ -966,5 +1178,48 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     survivors = [boards / 'cross.json', *boards.glob('.omarchyform-park-*/entry')]
     assert any(p.is_file() and p.read_bytes() == b'before-interrupt' for p in survivors)
     assert not (trash / 'interrupted.json').exists()
+
+    # Once the new board is visible, a second helper must not be able to
+    # save a version until the previous occupant's history has been cleared.
+    # Probe from a separate open description at the actual deletion point.
+    shared = versions_root / 'v1' / 'history-lock.json'
+    reused = boards / 'history-lock.json'
+    checked = []
+    def assert_excluded(mode):
+        fd = os.open(versions_root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            raise AssertionError('history cleanup and save could run together')
+        except BlockingIOError:
+            checked.append(mode)
+        finally:
+            os.close(fd)
+
+    native_rmtree = shutil.rmtree
+    def clear_history(path, *args, **kwargs):
+        if Path(path) == shared:
+            assert reused.read_bytes() == b'arrived'
+            assert_excluded(fcntl.LOCK_SH)
+        native_rmtree(path, *args, **kwargs)
+
+    for action in ('move', 'publish'):
+        source = (boards if action == 'move' else trash) / 'arriving.json'
+        source.write_bytes(b'arrived')
+        shared.mkdir(parents=True, exist_ok=True)
+        (shared / '20200101-000000.json').write_bytes(b'stale')
+        request = ([boards, source.name, boards, reused.name, versions_root / 'v1' / source.name,
+                    shared, versions_root] if action == 'move' else [boards, 'history-lock', source, versions_root])
+        with patch.object(shutil, 'rmtree', clear_history):
+            assert run_in_process(action, request)[0] == 0
+        assert not shared.exists()
+        def guarded_swap(src, dst):
+            assert_excluded(fcntl.LOCK_EX)
+            native_exchange(src, dst)
+        with patch.object(helper, 'exchange_files', guarded_swap):
+            assert run_in_process('commit', [reused, backups / 'reused.bak', race_lock, '-', boards, backups,
+                                             shared, versions_root, 'spaced'], b'next')[0] == 0
+        assert [f.read_bytes() for f in shared.iterdir()] == [b'arrived']
+        reused.unlink()
+    assert checked == [fcntl.LOCK_SH, fcntl.LOCK_EX] * 2
 
 print('ok — private filesystem transport: titles absent from argv/environment, no children, commit/backup/conflict/collision semantics')

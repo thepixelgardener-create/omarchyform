@@ -88,7 +88,7 @@ Item {
   property int saveSerial: 0
   // When the oldest edit not yet written was made, or 0 when there is none.
   property real waitingSince: 0
-  readonly property bool diskReading: diskRead.running || (diskPeek.running && diskPeek.stale) || diskPeek.againStale !== ""
+  readonly property bool diskReading: versionSwap.running || diskRead.running || (diskPeek.running && diskPeek.stale) || diskPeek.againStale !== ""
   readonly property bool canEdit: boardLoaded && !damaged && pendingBoard === null && !diskReading
   readonly property bool busy: persistence.busy || diskReading
 
@@ -263,21 +263,34 @@ Item {
   }
 
   // The helper has put the version in the board's place, or has said why not.
-  function swappedVersion(board, label, code) {
+  function swappedVersion(board, label, code, result) {
+    if (code === 12 || code === 9) {
+      const message = code === 12
+        ? session.ctl.t("Disk sync failed after a change. Check %1 before closing.", result)
+        : session.ctl.t("Restore interrupted — check the recovery file at %1", result)
+      session.ctl.library.recoveryMessage = message
+      if (board === session.ctl.currentBoard) session.raiseConflict(message)
+      return
+    }
+    const split = code === 7 && result ? result.indexOf("\n") : -1
+    if (split >= 0) {
+      const message = session.ctl.t("Restore interrupted — check the recovery file at %1", result.slice(split + 1))
+      session.ctl.library.recoveryMessage = message
+      session.ctl.flash(message)
+    }
     if (board !== session.ctl.currentBoard) return
     if (code === 0) {
       session.restoredTo = label
       // The watcher says so as well; asked for here in case it is slow to.
       session.externalWrite()
     } else if (code === 7) {
-      session.ctl.flash(session.ctl.t("The board changed on disk first, so nothing was put back"))
+      if (split < 0) session.ctl.flash(session.ctl.t("The board changed on disk first, so nothing was put back"))
       session.externalWrite()
     } else if (code === 8) session.ctl.flash(session.ctl.t("That version is no longer there"))
+    else if (code === 6) session.ctl.flash(session.ctl.t("Another program has this board open for writing. Close it and retry."))
+    else if (code === 10) session.ctl.flash(session.ctl.t("Could not get a file lease to replace this board safely"))
+    else if (code === 11) session.ctl.flash(session.ctl.t("Could not keep an earlier version. The board is unchanged."))
     else if (code === 5) session.ctl.flash(session.ctl.t("That version is %1, so the board is as it was", session.ctl.tv(Store.TOO_LARGE)))
-    else if (code === 9) {
-      session.ctl.flash(session.ctl.t("Board changed during restore and rollback failed; the competing version was preserved"))
-      session.externalWrite()
-    }
     else session.ctl.flash(session.ctl.t("Could not go back to that version; the board is as it was"))
   }
 
@@ -293,7 +306,8 @@ Item {
     id: versionSwap
     property string board: ""
     property string label: ""
-    onExited: function (code) { session.swappedVersion(versionSwap.board, versionSwap.label, code) }
+    stdout: StdioCollector { id: swapResult; waitForEnd: true }
+    onExited: function (code) { session.swappedVersion(versionSwap.board, versionSwap.label, code, swapResult.text) }
   }
 
   function savedBoard(path, text, revision) {
@@ -345,13 +359,24 @@ Item {
     }
   }
 
+  // An edit can race a rename. Either the refused save or its subsequent
+  // read can arrive after the path changes. The old revision says nothing
+  // about the new path. Retry only the still-dirty model.
+  function retryAfterRename(path) {
+    if (path === session.ctl.boardPath) return false
+    session.resolving = ""
+    session.save(true)
+    session.drainPending()
+    return true
+  }
+
   // The write was refused because the file is no longer the revision this
   // session last saw. Nothing was written and the text is still in hand, so
   // the only question is whether what is there now is really someone else's.
   // Keep the previous revision until peek returns both its descriptor's
   // revision and bytes and reconciliation proves that disk copy is ours.
   function staleSave(path, revision) {
-    if (path !== session.ctl.boardPath) return
+    if (session.retryAfterRename(path)) return
     // The revision says how big what is there now is. Larger than a board may
     // be, it is not read to find out whose it is: it is not this session's.
     if (Store.revisionBytes(revision) > Store.MAX_BOARD_BYTES) {
@@ -672,6 +697,7 @@ Item {
   }
 
   function diskPeeked(board, stale, path, code, payload, serial) {
+    if (stale && session.retryAfterRename(path)) return
     var peekRevision = ""
     var raw = ""
     if (code === 0 && payload !== "") {
@@ -729,8 +755,16 @@ Item {
     // is the save that just landed, and writing the board out again only to
     // recognise it cost as much as the save had: 31ms on a 3000-item board,
     // after every save, on the shell's thread.
-    if (raw === session.lastSavedText || (session.loadedText !== "" && raw === session.loadedText)
-        || (persistence.busy && raw === persistence.contents)) return
+    if (raw === session.lastSavedText || (session.loadedText !== "" && raw === session.loadedText)) {
+      // Copying a board or restoring identical bytes changes its inode.
+      // Adopt the revision read with those bytes for the next restore.
+      if (!session.busy) {
+        session.revision = peekRevision
+        session.restoredTo = ""
+      }
+      return
+    }
+    if (persistence.busy && raw === persistence.contents) return
     var mine = session.comparisonText()
     if (raw === mine) return
     if (mine === session.lastSavedText) {
@@ -779,6 +813,8 @@ Item {
     translator: session.ctl
     onCompleted: function(path, text, revision) { session.savedBoard(path, text, revision) }
     onFailed: function(message) { session.failedSave(message) }
+    onRecovery: function(message) { session.ctl.library.recoveryMessage = message }
+    onSyncFailed: function(message) { session.raiseConflict(message) }
     onStale: function(path, revision) { session.staleSave(path, revision) }
     onDelayed: function(message) { session.saveError = message }
   }
@@ -833,7 +869,7 @@ Item {
       else if (!session.boardLoaded) {
         if (code === 5) session.refuseLarge()
         else session.refusePath()
-      }
+      } else session.diskReadFailed(session.ctl.currentBoard)
     }
   }
 

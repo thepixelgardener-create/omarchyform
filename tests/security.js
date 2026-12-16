@@ -340,6 +340,8 @@ const reviewedArguments = [
   'BoardExchange.qml: "clipcopy", []',
   'BoardExchange.qml: "importimage", [next.pane.imagesDir, "drop-" + Date.now() + "-" + exchange.dropSeq, next.path]',
   'BoardExchange.qml: "cliptext", [exchange.ctl.dataDir]',
+  'BoardLibrary.qml: "peek", [library.trashIndexPath, library.trashDir]',
+  'BoardLibrary.qml: "trashscan", [library.trashDir]',
   'BoardLibrary.qml: "mkdir", [library.boardsDir, dir]',
   // A board's earlier versions follow it: where they are and where they go
   // ride with the move, on stdin like the names they are made from.
@@ -363,7 +365,7 @@ const reviewedArguments = [
   // the scene finds its staging folder in its environment.
   'bin/omarchyform: "bash", [PICTURE_HELPER, "checkimages", imagesDir]',
   'bin/omarchyform: "qs", ["--no-color", "-p", SCENE]',
-  'BoardLibrary.qml: ["find", library.boardsDir, "-mindepth", "1", "-printf", "%y\\\\t%P\\\\n"]',
+  'BoardLibrary.qml: ["find", "-H", library.boardsDir, "-mindepth", "1", "-regextype", "posix-extended", "-type", "d", "-regex", ".*/[.]omarchyform-(park|move)-[a-z0-9_]{8}", "-prune", "-o", "-printf", "%y\\\\t%P\\\\n"]',
   'Omarchyform.qml: ["cp", "-n", root.legacyPath, root.boardsDir + "/board.json"]'
 ]
 const runtimeQml = fs.readdirSync(root).filter(f => f.endsWith('.qml'))
@@ -404,7 +406,7 @@ assert.match(privateProcess, /\["python3", request\.activeCommand\[1\]\.replace/
 assert.match(privateProcess, /worker\.write\(request\.activeCommand\[2\]/, 'operation and names travel on stdin')
 for (const [file, ids] of Object.entries({
   'BoardPersistence.qml': ['commit'], 'BoardSession.qml': ['diskRead', 'diskPeek', 'pathCheck', 'versionList', 'versionSwap'],
-  'BoardLibrary.qml': ['mkdirProc', 'moveProc', 'trashProc', 'restoreProc', 'purgeProc'],
+  'BoardLibrary.qml': ['indexRead', 'trashScan', 'mkdirProc', 'moveProc', 'trashProc', 'restoreProc', 'purgeProc'],
   'BoardExchange.qml': ['reading', 'publish', 'discardImages'], 'BoardPane.qml': ['imagePublish'],
   'Omarchyform.qml': ['initProc']
 })) {
@@ -415,6 +417,9 @@ for (const [file, ids] of Object.entries({
 const privateTest = spawnSync('python3', [path.join(root, 'tests/private-files.py')], {encoding: 'utf8', timeout: 15000})
 assert.equal(privateTest.status, 0, privateTest.stderr || String(privateTest.error))
 process.stdout.write(privateTest.stdout)
+const durability = spawnSync('python3', [path.join(root, 'tests/durability.py')], {encoding: 'utf8', timeout: 15000})
+assert.equal(durability.status, 0, durability.stderr || String(durability.error))
+process.stdout.write(durability.stdout)
 // And the versions it keeps of a board: which saves, how many, going back.
 const versionsTest = spawnSync('python3', [path.join(root, 'tests/versions-files.py')], {encoding: 'utf8', timeout: 60000})
 assert.equal(versionsTest.status, 0, versionsTest.stderr || String(versionsTest.error))
@@ -528,7 +533,7 @@ cat > "$SCREEN_DIR/clipboard"
   fs.mkdirSync(boards); fs.mkdirSync(backups)
   const board = path.join(boards,'private.json'), backup = path.join(backups,'private.bak')
   for (const text of [secret,secret+'changed']) {
-    const committed = run(['commit',board,backup,path.join(dir,'board.lock'),'-',boards,backups],text)
+    const committed = run(['commit',board,backup,path.join(dir,'board.lock'),'-',boards,backups],text+'\0')
     success(committed)
     assert.ok(!(committed.stdout+committed.stderr).includes(secret), 'commit reports metadata only')
   }
@@ -544,7 +549,7 @@ cat > "$SCREEN_DIR/clipboard"
     const nested = path.join(boards,'folder','nested.json'), nestedBackup = path.join(backups,'folder','nested.bak')
     const lock = path.join(dir,'locks','nested.lock')
     for (const text of [secret,secret+'changed'])
-      success(run(['commit',nested,nestedBackup,lock,'-',boards,backups],text))
+      success(run(['commit',nested,nestedBackup,lock,'-',boards,backups],text+'\0'))
     success(run(['mkdir',boards,'made']))
     for (const folder of [path.dirname(nested),path.dirname(nestedBackup),path.dirname(lock),path.join(boards,'made')])
       assert.equal(fs.statSync(folder).mode & 0o777,0o700,`helper folder is private under umask 000: ${path.relative(dir,folder)}`)

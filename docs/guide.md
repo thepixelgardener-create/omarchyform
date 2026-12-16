@@ -375,9 +375,18 @@ rather than destroying it, and records where it came from, so `t` and `enter`
 put it back exactly where it was. An occupied destination is refused and the
 item stays in the trash. Filesystem operations reject traversal and symlinks
 inside the boards, backups and trash folders; those folders themselves may be
-symlinks. If the trash index cannot be saved, the browser keeps its pending state
-and shows `ctrl+s` to retry; keep the application running until that succeeds. Only `x` inside the trash actually destroys
-something, and it asks twice.
+symlinks. The browser applies each change to the latest trash index. If the
+index changes again or the write fails, keep the application running and
+press `ctrl+s` to retry. The first request to close warns of pending changes.
+If the shell exits between a move and the index update, opening the trash
+again finds new entries by the original paths encoded in their names.
+
+Pressing `x` twice in the trash deletes that entry and its earlier versions.
+When a move crosses filesystems the original stays on the source drive, even
+after deletion. Press `b` to see up to eight recent recovery notices,
+including where to [check for later edits and remove
+the retained original](files.md#where-your-board-lives). If a trashed folder
+itself contains a recovery file, deletion stops so you can check it first.
 
 ## Getting things in and out
 
@@ -482,6 +491,14 @@ and shows an error; use `ctrl+s` to retry. A slow save stays in progress until
 the disk operation completes; retrying cannot replace its destination. Closing the surface keeps an in-flight
 save running in the shell; it does not wait for disk completion.
 
+If another program has the board open for writing, close that writer before
+retrying. A drive that cannot grant a Linux file lease cannot safely replace
+an existing board. Save a copy on a drive that supports leases.
+
+A disk sync warning means the drive could not confirm a change. Keep the
+board open, save a copy on reliable storage, and [check the recovery
+files](files.md#where-your-board-lives) before closing.
+
 The disk beside the board's name says where it stands: a plain disk when what is
 on screen is in the file, the accent-coloured disk with a pencil while an edit
 has not been written yet, a red disk with `!` when a write failed or someone else's
@@ -518,6 +535,11 @@ trash destroys them with it. Whatever is on screen and not yet written is
 written first, and a board with a failed save or two versions waiting for a
 choice has to be settled before it can be taken back. A read-only board lists
 its versions and cannot go back to one.
+
+If Omarchyform cannot keep the current board as an earlier version, it stops
+the restore. The same applies to **Replace the version on disk** for files
+up to 32 MiB. Larger files cannot be backed up. Ordinary saves can still
+succeed when the earlier versions folder is unavailable.
 
 This is not the timeline 0.4.7 to 0.4.10 had: nothing is recorded inside the
 board's file, and a version is a whole board rather than a step.

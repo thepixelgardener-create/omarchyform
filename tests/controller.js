@@ -325,6 +325,17 @@ const { controller } = require('./workspace-harness')
   assert.equal(flushed, 1, 'the open board is saved before the rename goes ahead')
   assert.equal(c.library.busy, true, 'and the move is under way')
   assert.equal(c.library.message, '')
+  c.library.trashIndexPath = '/trash/index.json'
+  for (const op of ['moveProc', 'trashProc', 'restoreProc', 'purgeProc']) {
+    c.libraryProcs[op].running = true
+    c.library.show()
+    c.library.toggleTrash()
+    assert.equal(c.library.inTrash, false)
+    assert.equal(c.libraryProcs.indexRead.running, false, 'no scan over an in-flight ' + op)
+    c.libraryProcs[op].running = false
+  }
+  c.library.toggleTrash()
+  assert.equal(c.libraryProcs.indexRead.running, true, 'refresh normally once the move is done')
 
   c = rename()
   c.session.conflict = true
@@ -544,6 +555,29 @@ console.log('ok — controller: board-local marks, pinning, backup names and his
   assert.match(c.library.trashIndexError,/invalid/)
   c.library.acceptTrashIndex('{"version":1,"entries":[]}')
   assert.equal(c.library.trashIndexError,'')
+  c.workspace.opened = true
+  c.library.trashIndexNeedsRead = false
+  c.library.pendingTrash = { entry: { file: 'later', path: 'a.json', dir: false, at: '' }, add: true }
+  c.library.trashIndexError = 'trash index could not be saved'
+  assert.equal(c.workspace.close(), false, 'first close warns about unsaved trash entries')
+  assert.equal(c.workspace.opened, true)
+  assert.equal(c.workspace.close(), true)
+  assert.equal(c.library.trashIndexSaving, true, 'closing retries the index once')
+}
+{
+  const c = controller()
+  const entry = { file: 'later', path: 'a.json', dir: false, at: '' }
+  c.library.pendingTrash = { entry, add: true }
+  c.library.indexSyncNeeded = true
+  const writes = []
+  c.libraryProcs.indexWrite.save = (...args) => writes.push(args)
+  c.library.acceptTrashIndex(JSON.stringify({version: 1, entries: [entry]}), 'visible')
+  assert.equal(writes.length, 1, 'visible bytes after a failed sync still need a confirmed write')
+  assert.equal(writes[0][6], 'visible')
+  assert.ok(c.library.pendingTrash)
+  c.library.indexSaved()
+  assert.equal(c.library.pendingTrash, null)
+  assert.equal(c.library.indexSyncNeeded, false)
 }
 {
   // The marquee: what it catches, what it leaves, and the cursor it hands to
@@ -2385,6 +2419,10 @@ console.log('ok — controller: the canvas colour is a remembered setting, not p
   c.root.runPaletteChoice()
   assert.equal(c.root.paletteVisible, false)
   assert.equal(h.versionSwap.running, true)
+  assert.equal(c.doc.canEdit, false)
+  assert.equal(c.library.boardSettled, false, 'a version restore blocks rename')
+  c.session.openBoard('too-soon.json')
+  assert.equal(c.doc.currentBoard, here, 'a version restore keeps its document')
   assert.deepEqual(Array.from(h.versionSwap.command.slice(-10)), ['restore', '/boards/' + here, '/versions/v1/' + here, older,
     c.workspace.backupPathFor(here), c.workspace.lockPathFor(here), c.session.revision,
     '/boards', '/backups', '/versions'])
@@ -2402,6 +2440,11 @@ console.log('ok — controller: the canvas colour is a remembered setting, not p
   assert.equal(c.session.restoredTo, '', 'said once')
   assert.equal(c.session.revision, 'rev-fresh')
   assert.equal(c.root.canEdit, true)
+  c.session.diskText = c.session.lastSavedText
+  c.session.diskRevision = 'new-inode'
+  c.session.swappedVersion(here, 'Today 11:00', 0)
+  assert.equal(c.session.revision, 'new-inode', 'an identical restore adopts its new revision')
+  assert.equal(c.session.restoredTo, '', 'the next external edit cannot be labeled a restore')
   // A change on disk after that is only a change on disk.
   c.session.diskText = board(['from the command line'])
   c.session.externalWrite()
@@ -2452,13 +2495,24 @@ console.log('ok — controller: the canvas colour is a remembered setting, not p
 
   // What the helper refuses is said, and the board is as it was.
   c.session.loadBoard(board(['clean again']), false)
-  for (const [code, said] of [[7, /changed on disk first/], [8, /no longer there/], [5, /is larger than 32 MB/], [3, /Could not go back/]]) {
+  for (const [code, said] of [[7, /changed on disk first/], [8, /no longer there/], [5, /is larger than 32 MB/],
+    [6, /open for writing/], [10, /file lease/], [11, /keep an earlier version/], [3, /Could not go back/]]) {
     c.root.statusText = ''
     c.session.diskText = board(['clean again'])
     c.session.swappedVersion(here, 'Today 10:00', code)
     assert.match(c.root.statusText, said)
     assert.equal(c.items.get(0).itext, 'clean again')
   }
+  c.session.swappedVersion(here, 'Today 10:00', 12, '/boards/.omarchyform-12345678')
+  assert.equal(c.doc.diskChanged, true, 'a visible but unsynced restore cannot silently resume autosave')
+  assert.match(c.library.recoveryMessage, /sync failed.*12345678/)
+  c.session.clearConflict()
+  c.session.swappedVersion(here, 'Today 10:00', 9, '/backups/board.conflict-42')
+  assert.equal(c.doc.diskChanged, true, 'a failed rollback cannot silently resume autosave either')
+  assert.match(c.library.recoveryMessage, /Restore interrupted.*conflict-42/)
+  c.session.clearConflict()
+  c.session.swappedVersion(here, 'Today 10:00', 7, 'revision\n/backups/board.conflict-43')
+  assert.match(c.root.statusText, /Restore interrupted.*conflict-43/, 'do not overwrite the recovery notice')
   // Only a name the helper could have listed is ever sent back to it.
   h.versionSwap.command = null
   for (const name of ['../../boards/other.json', '20261301-000000.json', '', undefined]) c.root.restoreVersion(name)
@@ -2548,6 +2602,23 @@ console.log('ok — controller: the canvas colour is a remembered setting, not p
   // Security sweep regressions: fail-closed peek, conflict-copy intervening
   // edits, reload clearing editIndex, and prototype-colliding picture names.
   const disk = text => JSON.stringify({ version: 5, nextId: 2, items: [{ id: 1, kind: 'note', x: 0, y: 0, w: 180, h: 140, text }], links: [] })
+  for (const late of ['save', 'peek']) {
+    const c = controller()
+    c.session.loadBoard(disk('mine'), false)
+    c.session.revision = 'rev-original'
+    c.items.setProperty(0, 'itext', 'edited during rename')
+    c.root.save()
+    const old = c.writes[0]
+    const from = c.doc.currentBoard
+    c.library.openBoardMoved(from, 'renamed.json')
+    c.persistence.busy = false
+    if (late === 'save') c.session.staleSave(old.path, '')
+    else c.session.diskPeeked(from, true, old.path, 0, '')
+    assert.equal(c.writes.length, 2, 'retry the edit that raced the rename')
+    assert.equal(c.writes[1].path, '/boards/renamed.json')
+    assert.equal(c.writes[1].expected, 'rev-original')
+    assert.match(c.writes[1].text, /edited during rename/)
+  }
   // S-01 + red-team #1: helper failure on externalWrite or staleSave fails closed,
   // retains the previous revision so retries never overwrite unseen changes, and
   // keeps saving blocked across queued stale reconciliations.

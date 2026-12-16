@@ -205,6 +205,8 @@ Item {
     property string input: ""
     property string trashIndexError: ""
     property string message: ""
+    property string recoveryMessage: ""
+    readonly property var recoveryHistory: recoveryMessage ? [recoveryMessage] : []
     property string dir: ""
     property string currentBoard: ""
     property var rows: []

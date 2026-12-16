@@ -112,6 +112,7 @@ ShellRoot {
         test.first = test.doc.versions[0].name
         test.check(test.version(test.first) === "first", "and it is the board the first save replaced: " + test.version(test.first))
         test.doc.restoreVersion(test.first)
+        test.check(test.doc.saving && !test.doc.canEdit, "the restore holds the board until the swap completes")
         test.next(6)
       } else if (test.stage === 6 && test.doc.items.count === 1 && test.doc.canEdit && !test.doc.saving) {
         test.check(test.onScreen() === "first", "going back puts that version on screen: " + test.onScreen())
@@ -149,6 +150,8 @@ ShellRoot {
         test.next(10)
       } else if (test.stage === 10 && test.ticks > 8) {
         test.check(test.onScreen() === "first,second,third" && test.doc.canEdit, "a version that is gone changes nothing")
+        test.doc.moveFailed()
+        test.check(test.doc.diskChanged, "a failed rename with a parked original pauses autosave and warns on close")
         test.doc.destroy()
         test.next(11)
       } else if (test.stage === 11 && test.ticks > 2) {

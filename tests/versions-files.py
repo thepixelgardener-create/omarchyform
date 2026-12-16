@@ -19,6 +19,8 @@ HELPER = Path(__file__).resolve().parent.parent / 'BoardFiles.py'
 
 def run(op, args, body=b''):
     request = ('\0'.join([op, str(len(args)), *map(str, args)]) + '\0').encode() + body
+    if op == 'commit':
+        request += b'\0'
     return subprocess.run(['python3', str(HELPER)], input=request, capture_output=True, timeout=30)
 
 
@@ -86,6 +88,10 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-versions-') as directory:
     future = aged(kept, names(kept)[-1], '29990101-000000.json')
     assert commit(b'eight', 'always').returncode == 0
     assert names(kept)[-1] == '29990101-000001.json' and (kept / names(kept)[-1]).read_bytes() == b'seven'
+    # A clock change must not let rapid autosaves flush older versions.
+    before = names(kept)
+    assert commit(b'typing').returncode == 0 and commit(b'eight').returncode == 0
+    assert names(kept) == before
     (kept / '29990101-000001.json').unlink()
     aged(kept, future, '20200102-000000.json')
 
@@ -146,13 +152,16 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-versions-') as directory:
     assert commit(b'small').returncode == 0
     assert names(kept)[0] == '20190102-000000.json' and len(names(kept)) == 2
 
-    # A version that cannot be kept never stops the save: the folder is a
-    # file, is a link, or is outside where versions go.
+    # Ordinary autosaves tolerate unavailable history. Explicit replacement
+    # and restore promise a version, so they must leave the board intact.
     for name in list(names(kept)):
         (kept / name).unlink()
     kept.rmdir()
     assert run('commit', [board, backup, lock, '-', boards, backups], b'plain').returncode == 0
     kept.write_bytes(b'in the way')
+    saved = backup.read_bytes()
+    assert commit(b'must not replace', 'always').returncode == 11
+    assert board.read_bytes() == b'plain' and backup.read_bytes() == saved
     assert commit(b'saved anyway').returncode == 0 and board.read_bytes() == b'saved anyway'
     kept.unlink()
     elsewhere = root / 'elsewhere'
@@ -161,13 +170,15 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-versions-') as directory:
     assert commit(b'and again').returncode == 0 and board.read_bytes() == b'and again' and names(elsewhere) == []
     kept.unlink()
     outside = run('commit', [board, backup, lock, '-', boards, backups, elsewhere / 'x.json', versions, 'always'], b'once more')
-    assert outside.returncode == 0 and board.read_bytes() == b'once more' and names(elsewhere) == []
+    assert outside.returncode == 11 and board.read_bytes() == b'and again' and names(elsewhere) == []
+    assert run('commit', [board, backup, lock, '-', boards, backups, elsewhere / 'x.json', versions, 'spaced'],
+               b'once more').returncode == 0 and names(elsewhere) == []
 
     # A save that says nothing about versions keeps none, as before.
     assert run('commit', [board, backup, lock, '-', boards, backups], b'plain').returncode == 0
     assert not kept.exists()
 
-    # Invalid timestamps and datetime.max boundary never break saves or version listing,
+    # Invalid timestamps and datetime.max never break autosaves or version listing,
     # and versions output is bounded at MAX_VERSIONS_LISTED on the helper side.
     kept.mkdir(parents=True, exist_ok=True)
     (kept / '99999999-999999.json').write_bytes(b'bogus')
@@ -175,7 +186,8 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-versions-') as directory:
     listed_valid = run('versions', [kept, versions]).stdout.decode()
     assert '99999999-999999.json' not in listed_valid
     (kept / '99991231-235959.json').write_bytes(b'maxdate')
-    assert commit(b'past-maxdate', 'always').returncode == 0 and board.read_bytes() == b'past-maxdate'
+    assert commit(b'past-maxdate', 'always').returncode == 11 and board.read_bytes() == b'past-bogus'
+    assert commit(b'past-maxdate').returncode == 0 and board.read_bytes() == b'past-maxdate'
     for name in list(names(kept)):
         (kept / name).unlink()
     for i in range(215):
@@ -206,6 +218,12 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-versions-') as directory:
     assert not renamed.exists() and len(names(binned)) == 1
     assert run('move', [trash, binned.name, boards, 'renamed.json', binned, renamed, versions]).returncode == 0
     assert len(names(renamed)) == 1 and not binned.exists()
+    # A crash can land after the board reaches trash but before its versions
+    # follow. Restoring it then must leave the original history in place.
+    (boards / 'renamed.json').rename(trash / binned.name)
+    assert run('move', [trash, binned.name, boards, 'renamed.json', binned, renamed, versions]).returncode == 0
+    assert (boards / 'renamed.json').read_bytes() == b'moving'
+    assert len(names(renamed)) == 1 and (renamed / names(renamed)[0]).read_bytes() == b'plain'
     assert run('move', [boards, 'renamed.json', trash, binned.name, renamed, binned, versions]).returncode == 0
     assert run('purge', [trash, binned.name, binned, versions]).returncode == 0
     assert not (trash / binned.name).exists() and not binned.exists()

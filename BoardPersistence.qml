@@ -20,6 +20,8 @@ Item {
   signal delayed(string message)
   signal completed(string path, string text, string revision)
   signal failed(string message)
+  signal recovery(string message)
+  signal syncFailed(string message)
   // The file moved underneath this write. Nothing was written, the caller
   // still holds what it meant to write, and the revision that is there now
   // comes back with it.
@@ -94,19 +96,42 @@ Item {
     // the helper waits for an end of file that never comes.
     onStarted: {
       commit.write(persistence.contents)
+      commit.write("\0") // Distinguish a complete board from a writer that died mid-save.
       commit.stdinEnabled = false
     }
     onExited: function(code) {
       if (code === 127) { persistence.fail(persistence.t("Could not start the filesystem helper; install Python 3 and retry")); return }
       if (code === 7) {
+        // A third writer may have won the rollback. The first line is
+        // still the revision to compare. Any remainder names the other file.
+        const split = committed.text.indexOf("\n")
+        if (split >= 0) persistence.recovery(persistence.t("Save interrupted — check the recovery file at %1", committed.text.slice(split + 1)))
         persistence.busy = false
-        persistence.stale(persistence.target, committed.text)
+        persistence.stale(persistence.target, split < 0 ? committed.text : committed.text.slice(0, split))
         return
       }
       if (code === 3) { persistence.fail(persistence.t("Board path goes through a symlink; not saved")); return }
       // Larger than a board is opened at: written, it could not be read back.
       if (code === 5) { persistence.fail(persistence.t("Board is %1, so it was not saved; shorten or remove a note", persistence.t(Store.TOO_LARGE))); return }
-      if (code === 9) { persistence.fail(persistence.t("Board changed during save and rollback failed; the competing version was preserved")); return }
+      if (code === 6) { persistence.fail(persistence.t("Another program has this board open for writing. Close it and retry.")); return }
+      if (code === 10) { persistence.fail(persistence.t("Could not get a file lease to replace this board safely")); return }
+      if (code === 11) { persistence.fail(persistence.t("Could not keep an earlier version. The board is unchanged.")); return }
+      if (code === 12) {
+        const message = persistence.t("Disk sync failed after a change. Check %1 before closing.", committed.text)
+        persistence.recovery(message)
+        persistence.syncFailed(message)
+        persistence.fail(message)
+        return
+      }
+      if (code === 9) {
+        const message = persistence.t("Save interrupted — check the recovery file at %1", committed.text)
+        persistence.recovery(message)
+        // A failed rollback can leave our new, unconfirmed bytes visible.
+        // Seeing those same bytes on retry does not prove a durable save.
+        persistence.syncFailed(message)
+        persistence.fail(message)
+        return
+      }
       if (code !== 0) { persistence.fail(persistence.t("Could not replace the board; the version on disk is untouched")); return }
       persistence.busy = false
       persistence.completed(persistence.target, persistence.contents, committed.text)

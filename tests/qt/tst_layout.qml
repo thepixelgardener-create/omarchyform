@@ -76,6 +76,8 @@ TestCase {
       property string input: ""
       property string trashIndexError: ""
       property string message: ""
+      property string recoveryMessage: ""
+      readonly property var recoveryHistory: recoveryMessage ? [recoveryMessage] : []
       property string dir: ""
       property string currentBoard: "board.json"
       property var rows: []
@@ -154,6 +156,30 @@ TestCase {
       compare(title.textFormat, Text.PlainText)
       compare(title.text, ctl.boardTitle)
     } finally { ctl.boardTitle = oldTitle }
+  }
+
+  function test_recoveryPathSurvivesIndexError() {
+    const message = "recover /<b>work</b>/" + "long folder/".repeat(12) + ".omarchyform-park-abcd1234/entry"
+    const banner = findChild(browser, "browser-recovery")
+    try {
+      ctl.library.showing = true
+      ctl.library.recoveryMessage = message
+      ctl.library.trashIndexError = "index error"
+      tryVerify(function () { return banner.visible && banner.height > 0 })
+      compare(banner.text, message)
+      const labels = []
+      test.textsUnder(banner, labels)
+      const path = labels.find(label => label.text === message)
+      verify(!!path)
+      compare(path.textFormat, Text.PlainText)
+      verify(path.lineCount > 1 && !path.truncated)
+      banner.dismissed()
+      compare(ctl.library.recoveryMessage, "")
+    } finally {
+      ctl.library.showing = false
+      ctl.library.recoveryMessage = ""
+      ctl.library.trashIndexError = ""
+    }
   }
 
   // The header is a bar, so it is painted in the kit's bar colours rather

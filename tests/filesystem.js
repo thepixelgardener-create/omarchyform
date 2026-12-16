@@ -61,7 +61,7 @@ try {
   assert.equal(spawnSync('bash',[path.join(__dirname,'../BoardFiles.sh'),'commit',
     path.join(linkedBoards,'a.json'),path.join(linkedBackups,'a.json.bak'),
     path.join(dir,'locks','linked.lock'),'-',linkedBoards,linkedBackups],
-    {encoding:'utf8',input:'through a linked root'}).status,0)
+    {encoding:'utf8',input:'through a linked root\0'}).status,0)
   assert.equal(fs.readFileSync(path.join(dir,'backups/a.json.bak'),'utf8'),'new','the version it replaced')
   assert.equal(fs.readFileSync(path.join(boards,'a.json'),'utf8'),'through a linked root')
   fs.writeFileSync(path.join(boards,'a.json'),'new')
@@ -179,6 +179,28 @@ try {
   assert.equal(firstDrop.stdout,'drop-1.png','the caller is told the name it got')
   assert.deepEqual(fs.readFileSync(path.join(images,'drop-1.png')),pngBytes,'the bytes arrive unchanged')
 
+  // A board must never be given a picture name until both the bytes and
+  // their final directory entry have been confirmed.
+  fs.writeFileSync(path.join(stubs,'sync'),
+    '#!/usr/bin/env bash\n[[ $1 == -- ]] || exit 99\n' +
+    'if [[ -d $2 ]]; then [[ $FAIL_SYNC != directory ]]; else [[ $FAIL_SYNC != file ]]; fi\n',
+    {mode:0o700})
+  for (const fail of ['file','directory']) {
+    const name='unsynced-'+fail
+    const result=spawnSync('bash',[path.join(__dirname,'../BoardFiles.sh'),'importimage',
+      images,name,path.join(source,'shot.png')],{encoding:'utf8',
+      env:{...process.env,PATH:stubs+':'+process.env.PATH,FAIL_SYNC:fail}})
+    assert.notEqual(result.status,0)
+    assert.equal(result.stdout,'')
+    const target=path.join(images,name+'.png')
+    assert.equal(fs.existsSync(target),fail==='directory','file sync comes before publication')
+    if (fail==='directory') {
+      assert.deepEqual(fs.readFileSync(target),pngBytes)
+      fs.unlinkSync(target)
+    }
+  }
+  fs.unlinkSync(path.join(stubs,'sync'))
+
   // A name already taken is never written over, and says so with a code of its
   // own rather than depending on how this coreutils version reports it.
   fs.writeFileSync(path.join(source,'other.png'),Buffer.concat([pngBytes,Buffer.from([0])]))
@@ -223,7 +245,7 @@ try {
   // there is no half-written file of ours to leave behind.
   const commit=(text,expected)=>spawnSync('bash',
     [path.join(__dirname,'../BoardFiles.sh'),'commit',board,backup,lock,expected,boards,path.join(dir,'backups')],
-    {encoding:'utf8',input:text})
+    {encoding:'utf8',input:text+'\0'})
 
   const wrote1=commit('one','')
   assert.equal(wrote1.status,0,'nothing there yet is the empty revision')
@@ -293,7 +315,7 @@ try {
   const script=path.join(__dirname,'../BoardFiles.sh')
   const backupsDir=path.join(dir,'backups')
   const racer=(text,out)=>
-    `printf %s ${JSON.stringify(text)} | bash ${JSON.stringify(script)} commit ${JSON.stringify(board)} `
+    `printf '%s\\0' ${JSON.stringify(text)} | bash ${JSON.stringify(script)} commit ${JSON.stringify(board)} `
     + `${JSON.stringify(backup)} ${JSON.stringify(lock)} ${JSON.stringify(run('revision',board).stdout)} `
     + `${JSON.stringify(boards)} ${JSON.stringify(backupsDir)} >${JSON.stringify(out)} 2>&1; `
     + `echo $? >${JSON.stringify(out + '.code')}`
@@ -320,7 +342,7 @@ try {
   // The rules the old backup step had, kept: a path through a symlink is
   // refused before anything is written.
   const behindLink=spawnSync('bash',[path.join(__dirname,'../BoardFiles.sh'),'commit',
-    path.join(boards,'escape/a.json'),backup,lock,'-',boards,path.join(dir,'backups')],{encoding:'utf8',input:'x'})
+    path.join(boards,'escape/a.json'),backup,lock,'-',boards,path.join(dir,'backups')],{encoding:'utf8',input:'x\0'})
   assert.equal(behindLink.status,3)
 
   // A copy saved to share carries its pictures inside it, so the bytes come out

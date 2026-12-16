@@ -303,11 +303,17 @@ Item {
   }
   BoardFileProcess {
     id: imagePublish
+    stdout: StdioCollector { id: imageResult; waitForEnd: true }
     onExited: function(code) {
       root.imageBusy = false
       // What it actually made a picture of, because the two things that can
       // vary are the two things worth confirming afterwards.
       if (code === 0) root.flash(root.t("PNG saved · %1", root.tv(Store.exportNote(root.pngPalette, root.pngCropped))), "png")
+      else if (code === 12) {
+        const message = root.t("Disk sync failed after a change. Check %1 before closing.", imageResult.text)
+        root.library.recoveryMessage = message
+        root.report(message, "png")
+      }
       else root.report(root.t("Could not save PNG; choose a location outside the app data folder"), "png")
     }
   }
@@ -362,6 +368,7 @@ Item {
       browserVisible: root.browsing, finding: root.finding,
       editingLink: root.editingLink, selectedLink: root.selectedLink,
       saveError: root.saveError, trashIndexError: root.library.trashIndexError,
+      recovery: !!root.library.recoveryMessage,
       diskChanged: root.diskChanged, damaged: root.damaged,
       failureText: root.failureText,
       paletteVisible: root.paletteVisible, arranging: root.arranging,

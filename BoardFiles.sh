@@ -15,8 +15,12 @@ umask 077
 place_new() {
   local temporary=$1 destination=$2
   [[ ! -e $destination && ! -L $destination ]] || exit 6
+  # A saved board can reference this picture immediately. Persist the
+  # bytes and the new name before telling the board it can use them.
+  sync -- "$temporary"
   mv -nT -- "$temporary" "$destination"
   [[ ! -e $temporary ]] || exit 6
+  sync -- "${destination%/*}"
 }
 
 # A picture bigger than this has no business on a board, whichever way it
@@ -260,6 +264,7 @@ operation=$1
 shift
 # Compatibility entry point for CLI/tests; productive QML uses BoardFileProcess
 # directly. Both paths call the same in-process filesystem implementation.
+# A commit body on stdin must end with a single NUL, supplied by its writer.
 case "$operation" in
   export|publish|move|check|snapshot|revision|filesize|read|commit|mkdir|private|purge)
     { printf '%s\0' "$operation" "$#"; if (( $# )); then printf '%s\0' "$@"; fi; cat; } |

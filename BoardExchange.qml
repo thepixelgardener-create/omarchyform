@@ -590,6 +590,14 @@ Item {
     id: publish
     stdout: StdioCollector { id: published; waitForEnd: true }
     onExited: function(code) {
+      if (code === 12) {
+        // The destination may already reference these pictures.
+        exchange.pendingLanded = []
+        const message = exchange.ctl.t("Disk sync failed after a change. Check %1 before closing.", published.text)
+        if (exchange.ctl.library) exchange.ctl.library.recoveryMessage = message
+        exchange.fail(message, "board")
+        return
+      }
       if (code !== 0) { exchange.fail(exchange.ctl.t("Could not save there; choose a location outside the app data folder"), "board"); return }
       exchange.pendingLanded = []
       // Completion signals still belong to the pane that started this operation.

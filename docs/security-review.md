@@ -82,7 +82,7 @@ The trace's third rule is for it.
 | CLI operations | stdin/file → model → helper | Parse as data, no evaluation. Invalid JSON must not echo content. CLI/security tests. |
 | Old board history | Board file → `readFile` → dropped | The edit history Omarchyform 0.4.7 to 0.4.10 kept after a board is parsed with the rest of the file, as any JSON reader parses it, through `parseJson`, and then dropped; it is never evaluated. A key after it counts on any line, so a newer version named there keeps the board read-only and the canvas after it is the canvas. A history that is not JSON, or holds more at once than `parseJson` allows, makes the file unreadable rather than half read. A full one costs about 0.2 s once, until the next save writes the board without it. `tests/suite.js`, `tests/editing.js`, `tests/cli.js`, `tst_legacy.qml`. |
 | The board's language | `~/.config/omarchy/language` → `BoardLanguage.qml` → `i18n/<code>.json` → text on screen | The language file is read for a code alone (`Store.languageCode`: two or three letters and a region, else English), so it never becomes a path of its own. It is read whole, unbounded: it is the user's own setting, one short line Omarchy writes, and anyone who can make it large can as well write the shell's own configuration. A catalog is the plugin's own file, parsed through `parseJson` and passed over if it is not an object. `tests/i18n.js` refuses a catalog entry English does not have, a hole it does not have, a missing plural form, a control character, and markup characters English does not have; where a translation is drawn as markup it is escaped as any text is. What is put into a translation (`%1`) is put in once and never read for holes. |
-| A board's earlier versions | Save → helper `commit` → `versions/v1/<board>/` → `versions`, `restore` → board file | The file a save replaces is copied by the helper, under the board's lock, at most every ten minutes, 40 a board and 64 MiB, oldest first; a copy that cannot be made never fails the save. Names and paths travel on stdin; folders are 0700 and versions 0600. A version is listed by name and size only, and only a name of the helper's own form (`YYYYMMDD-HHMMSS.json`, checked on both sides) is ever sent back. Going back is the helper replacing the board file under the lock, onto the revision the session holds, after keeping the board as it is; the board then reads it through the path every change on disk takes, so it is bounded and filled in as any board is, and unsaved edits become a conflict rather than being overwritten. Links are never followed, and nothing outside the versions folder is moved or removed. `tests/versions-files.py`, `tests/controller.js`, `tests/qml/tst_versions.qml`. |
+| A board's earlier versions | Save → helper `commit` → `versions/v1/<board>/` → `versions`, `restore` → board file | The file a save replaces is copied by the helper, under the board's lock, at most every ten minutes, 40 a board and 64 MiB, oldest first. Ordinary autosaves tolerate a missing history copy. Explicit replacement and restore stop if a required version cannot be kept (exit 11). Names and paths travel on stdin; folders are 0700 and versions 0600. A version is listed by name and size only, and only a name of the helper's own form (`YYYYMMDD-HHMMSS.json`, checked on both sides) is ever sent back. Going back is the helper replacing the board file under the lock, onto the revision the session holds, after keeping the board as it is; the board then reads it through the path every change on disk takes, so it is bounded and filled in as any board is, and unsaved edits become a conflict rather than being overwritten. Links are never followed, and nothing outside the versions folder is moved or removed. `tests/versions-files.py`, `tests/controller.js`, `tests/qml/tst_versions.qml`. |
 | A board drawn from the command line | `render` → loader → staging → Quickshell offscreen → chosen PNG | The board is read and bounded by the loader before anything starts (`boardLimit`, the byte limit), and its pictures go through `checkimages` first; the scene opens only what was cleared. The scene is handed a private staging folder inside the library by its environment: no path or name on a command line. It logs nothing and writes only `out.png` there; the stage is removed whether the run succeeds, is refused or times out, and a killed run's is cleared by the next. `tests/render.js`, `security.js`. |
 | Desktop install/open | Opt-in launcher files and summon payload | No automatic install hook; ownership/conflict checks, correct path encoding, no shell interpretation. Desktop tests and manual review. |
 
@@ -1332,9 +1332,8 @@ adversarial audit of `BoardFiles.py` / QML / CLI rollback semantics:
 - Hardened descriptor cleanup in `open_plain`/`read_bounded`/`locked`,
   `temporary_file` cleanup error handling, and post-`os.link` source cleanup in
   `move_new`.
-- Residual POSIX limit documented explicitly: an uncooperative writer holding
-  an open write descriptor to an exchanged inode can continue writing to it
-  after `same_identity` succeeds (cannot be prevented without mandatory locks).
+- This revision still allowed a writer holding an open descriptor to lose
+  edits after `same_identity`. The 2026-12-16 change below covers this case.
 
 ### Cross-filesystem moves — 2026-12-15
 
@@ -1348,17 +1347,156 @@ An interruption immediately after parking also leaves the original on disk.
 The hard-link fallback parks the source first so cleanup cannot unlink a
 replacement at the old name.
 
-For cross-filesystem copies, `move_stamp` checks the source tree before copying,
-before publication and before cleanup. It hashes names and file metadata,
+For cross-filesystem copies, this revision checked the source tree before
+copying, before publication and before cleanup. `move_stamp` hashes names and file metadata,
 without reading board contents or following links. Each pass visits each entry
 once and sorts names per directory. Memory holds the current traversal's
 directory listings and a fixed-size digest. A change before publication aborts
-the move. If the last check fails, the published destination keeps its index
-and versions, and the browser reports the retained original. An open writer
-can still write after the last check, as with a save.
+the move. The final check still left a window for later writes, addressed below.
 
 `tests/private-files.py` covers collisions at both names, partial copies,
 rollback I/O errors, interruption, hard-link fallback and edits to an open
 file while a sibling is copied or the destination is published.
 `tests/qml/tst_library.qml` verifies that the paths shown for rename, trash
 and restore contain the original bytes and that the index follows publication.
+
+### Writers that outlive a move or replacement — 2026-12-16
+
+[The follow-up review](https://github.com/omacom/omarchy-plugin-marketplace/issues/18192#issuecomment-7760696316)
+identified a gap between the last check and source deletion. An editor can
+write through an existing descriptor even after the helper returns. A
+correct copy and matching timestamps say nothing about those later writes.
+
+- A cross-filesystem move now retains the original directory entry
+  unconditionally. Only the destination stage is disposable. Each copy
+  needs space for the whole tree and leaves the original until the owner
+  removes it. Same-filesystem renames and hard links share the original
+  inode. Only those operations can drop the old name without losing late
+  writes. This also covers a hard link falling back to a copy on `EXDEV`.
+- Recovery folders usually live at the source root, outside a folder that
+  might itself be trashed later. A separately mounted subtree may need a
+  local recovery folder. Purge checks the whole target for parked originals
+  and detached files before deleting anything. The browser follows a linked
+  library root with `find -H`, skips staging and recovery trees, and keeps
+  recent recovery paths visible independently of other errors. A failed
+  rollback on an open board pauses autosave for a conflict decision.
+- For existing boards, save and restore take a
+  [Linux read lease](https://man7.org/linux/man-pages/man2/F_SETLEASE.2const.html)
+  on the original across the final path check and atomic exchange. An open
+  writer blocks replacement (exit 6). An unavailable lease also stops the
+  operation (exit 10). The helper ignores SIGIO during the lease, checks for
+  a break with `F_GETLEASE` and rolls back on a break. A briefly published
+  file returned by rollback also needs a lease before disposal.
+- A competing file that cannot be put back stays on its original filesystem.
+  Even if a bounded snapshot reaches backups on another filesystem, the
+  detached original survives. The private response on exit 9 gives its
+  path. A stale response (exit 7) can include that path on a second line
+  after the current revision when a third writer won the race.
+- A required earlier version that cannot be staged stops explicit
+  replacement and restore. Failure to publish it triggers rollback (exit 11
+  on a clean rollback). Ordinary autosave history remains best effort.
+  The CLI requires explicit force to overwrite an input above the backup
+  limit. A future timestamp uses the version's write time for spacing.
+  A shared lock on the versions directory lets separate saves proceed
+  together. Moves, purge and publication take it exclusively through history
+  cleanup so that a new occupant's first version cannot be swept away.
+  A large cross-filesystem copy can delay saves on other boards.
+- The trash index is read with `peek` and written with the revision-checked
+  helper, a separate lock and a backup. Each retry merges one pending change
+  into the latest valid listing. An index that lists itself or a private
+  recovery file is refused. A changed entry under the same name needs
+  attention. Closing warns while an index write is pending or failed.
+
+**Cost trace.** Cross-filesystem moves still make two metadata passes, each
+sorting the names in each directory, and one data copy. The former third
+pass and recursive deletion are gone. Purge adds a traversal of the names
+without following links, linear in the number of entries. The browser keeps
+up to eight distinct recovery messages. The lease and history locks use a constant number of
+descriptors. The trash index now shares the 32 MiB read and write bounds
+and guarded JSON parser. Validation, matching and serialization take time
+and space proportional to the index. Index contents go over stdin and the
+private reply pipe. No new data goes in process arguments.
+
+**Evidence.** `tests/private-files.py` holds descriptors open past return
+and exercises rollback, lease breaks, refused leases, competing writes,
+nested recovery folders and history cleanup. `tests/versions-files.py`
+covers failed retention and clock changes. The Quickshell library test
+injects an index edit during a move and another after the read, checks
+the stale write leaves the latter untouched and verifies both edits after
+retry. The same test reads a 32 MiB index and refuses one byte more.
+The versions test checks the board stays busy during restore.
+
+**Limits.** The protocol coordinates participating helpers and protects
+established writers. It cannot cover every kernel scheduling of an
+external open already resolving a name, or manual changes to a private
+recovery path.
+
+### Power loss and writeback errors — 2026-12-16
+
+An atomic [exchange](https://man7.org/linux/man-pages/man2/rename.2.html)
+protects a name from competing changes. Linux requires separate
+[fsync calls](https://man7.org/linux/man-pages/man2/fsync.2.html) to persist
+file contents and the directory entries that make them reachable.
+
+The CLI and Quickshell append one NUL byte to a commit on stdin. The
+helper reads at most 32 MiB plus the terminator and one overflow byte,
+then checks for a single final NUL before locking the library. This adds
+one bounded in-memory payload and a linear scan. A dead producer cannot
+commit a prefix, even if the prefix would be valid JSON. The marker is
+never written to the board. The private transport tests interrupt the
+input with both locks held and check the board, history and backup.
+
+1. The helper syncs each new directory name in its parent. A commit or
+   restore flushes the new data on the writing descriptor, while that
+   descriptor can still report delayed errors. For an existing board within
+   the backup limit it also syncs the backup data and its private name before
+   exchange. A crash during rotation can therefore leave a complete hidden
+   backup beside the older public backup.
+2. After exchange the helper syncs the board directory with both names
+   present. A required earlier version is synced before publication and its
+   directory afterwards. Failure here or before backup rotation triggers
+   the same guarded rollback as a competing writer. Rollback also syncs
+   its directory before allowing cleanup. Optional autosave history remains
+   best effort and prunes older files only after successful publication.
+3. The public backup name must reach storage before the helper releases
+   the evicted inode for cleanup and returns the new revision. A late
+   failure after rotation, failed rollback sync or new-file publication
+   can leave a visible change. Both an uncertain rollback (exit 9) and
+   a late sync error (exit 12) return a path privately and the
+   app reports the uncertainty. It keeps pictures referenced by a published
+   import, pauses automatic writes to the affected board and retains the
+   original for recovery where applicable. A crash before cleanup can
+   leave extra private files.
+4. Index writes use the same protocol. A move and its matching index update
+   are separate. New trash names carry a reversible path, so the browser
+   can reconstruct an interrupted addition and hide an already restored
+   entry without rewriting the index. Legacy names remain index-based
+   and are checked for presence. A visible rename or creation finishes
+   history bookkeeping even if the directory sync failed. When a crash
+   interrupted a trash move before the history moved, restore leaves the
+   history at the original name intact.
+   Scanning visits one directory without following links and returns at
+   most 10,000 stamped files or folders. The browser discards a partial
+   listing and warns if that bound is exceeded. Matching takes linear
+   time and space in the listing and the existing index.
+5. The helper syncs the source park before a cross-filesystem copy, writes
+   each copied file through a synced descriptor and syncs copied directories
+   from the leaves up. It syncs the destination before allowing hard-link
+   cleanup. Ordinary renames sync both affected directories. The helper
+   also syncs imported boards and editable or PNG exports. Image creation
+   waits for both file and directory sync before returning the picture name.
+
+`tests/durability.py` injects I/O errors at the staged file, directory,
+rotation and rollback steps. It also stops a separate helper process at
+three publication points with no cleanup and checks recovery on the next
+save. It also checks failed directory sync after rename, copy, import,
+export, creation and purge. Quickshell tests exercise a failed rollback,
+a visible but unconfirmed write, restoring
+an unindexed folder with escaped names and rejecting a symlink.
+
+These tests exercise program ordering, abrupt exit and reported storage
+errors. They do not simulate power removal from a physical drive. Durability
+assumes a persistent filesystem and hardware that honor successful sync
+requests. Pending edits, later writes by other programs, volatile filesystems
+and simultaneous loss of the device holding all copies remain outside this
+guarantee. Different filesystems cannot commit one atomic transaction.

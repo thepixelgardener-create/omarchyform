@@ -62,6 +62,9 @@ Item {
   function scheduleSave() { session.scheduleSave() }
   function flushSave() { session.flushSave() }
   function openBoard(path, fresh) { session.openBoard(path, fresh) }
+  function moveFailed() {
+    if (session.boardLoaded && !session.damaged) session.raiseConflict()
+  }
   // The board as it stood at earlier saves, newest first, once asked for:
   // rows of a name, a size and a time (Store.versionRows).
   readonly property var versions: session.versions

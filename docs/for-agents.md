@@ -61,12 +61,14 @@ do is `render` a board on white, on black or in one ink, which is how you
 look at what you made. See §7.
 
 It does not know which board is open right now, and does not touch the
-trash or the pictures beside a board. It does keep backups: every write saves
-the version it replaced, in `backups/` for a board in the library and as
+trash or the pictures beside a board. For files up to 32 MiB a write saves
+the version it replaced in `backups/` for a board in the library and as
 `<file>.bak` beside one anywhere else. A board in the library also keeps
 earlier versions, at most one every ten minutes, which the person can go back
 to from the board (**Earlier versions…** in the command list), so a change you
-make to a board they care about is one they can take back.
+make to a board they care about is one they can take back. An existing file
+needs a Linux file lease to replace it. If another program has it open for
+writing, wait for that program to finish and read the board again.
 
 ---
 
@@ -164,7 +166,9 @@ a file read-only and empty, leaves it as it is, and refuses to import one.
 `add` and `setText` refuse text that long, `add` and `link` refuse past the
 counts (`ops` reports `maximumItems` and `maximumConnectors`), and `apply`
 refuses to write a file past 32 MB. `validate` lists each under `warnings`;
-`setText` and `remove` are how to bring the board back under them.
+`setText` and `remove` are how to bring the board back under them. When
+repairing an input over 32 MiB, use `apply --out` with a new name. Replacing
+that input in place requires `--force` and skips the backup.
 
 `ops` also reports two connector label limits.
 

@@ -9,6 +9,7 @@ for (const scenario of ['processfailure', 'persistence', 'library', 'session', '
     fs.writeFileSync(path.join(dir, 'blocked.json'), 'original')
     fs.mkdirSync(path.join(dir, 'blocked.json.bak'))
     fs.writeFileSync(path.join(dir, 'damaged.json'), '{broken')
+    if (scenario === 'session') fs.mkdirSync(path.join(dir, 'versions'), { mode: 0o700 })
     // A folder inside the boards folder that points back at it: a.json there
     // is readable, but saving through it would be refused.
     fs.symlinkSync(dir, path.join(dir, 'linked'))
@@ -137,17 +138,27 @@ for (const scenario of ['processfailure', 'persistence', 'library', 'session', '
       fs.copyFileSync(path.join(__dirname, '..', 'BoardLanguage.qml'), path.join(dir, 'BoardLanguage.qml'))
     }
     if (scenario === 'library') {
-      for (const folder of ['boards', 'trash']) fs.mkdirSync(path.join(dir, folder), { mode: 0o700 })
+      for (const folder of ['linked-boards', 'trash']) fs.mkdirSync(path.join(dir, folder), { mode: 0o700 })
+      fs.symlinkSync(path.join(dir, 'linked-boards'), path.join(dir, 'boards'))
+      fs.symlinkSync(path.join(dir, 'trash'), path.join(dir, 'boards/skip-nested-link'))
       fs.writeFileSync(path.join(dir, 'boards/draft.json'), 'draft')
       fs.writeFileSync(path.join(dir, 'boards/late.json'), 'late')
       fs.writeFileSync(path.join(dir, 'boards/open.json'), 'open')
       fs.writeFileSync(path.join(dir, 'trash/old.json'), 'old')
+      // The move reached disk just before the shell exited. No index
+      // entry exists, and the original path includes both escapes.
+      const unlisted = path.join(dir, 'trash/20261216-105100~~work__x~1my~01folder')
+      fs.mkdirSync(unlisted)
+      fs.writeFileSync(path.join(unlisted, 'nested.json'), 'after restart')
+      fs.symlinkSync(unlisted, path.join(dir, 'trash/20261216-105100~~link'))
+      const indexLimit = 32 * 1024 * 1024
       fs.writeFileSync(path.join(dir, 'trash/index.json'), JSON.stringify({
         version: 1, entries: [{ file: 'old.json', path: 'old.json', dir: false }]
-      }))
+      }).padEnd(indexLimit))
+      fs.writeFileSync(path.join(dir, 'trash/too-large.json'), '{"entries":[]}'.padEnd(indexLimit + 1))
       // Exercise the real helper and its private reply. Force a cross-device
       // move, then fail publication and rollback. On the final request
-      // succeed with a writer still editing the original during publication.
+      // write through an open descriptor after the successful move returns.
       fs.writeFileSync(path.join(dir, 'failed-move.py'), `import errno
 import BoardFiles
 errors = iter([errno.EXDEV, errno.ENOSPC, errno.EIO])
@@ -155,16 +166,33 @@ publish = BoardFiles.move_new
 writer = None
 def fail_move(source, target):
     global writer
+    if source.endswith('my~01folder'):
+        return publish(source, target)
     if source.endswith('/late.json'):
         writer = open(source, 'ab', buffering=0)
     elif writer:
         publish(source, target)
-        writer.write(b'-edit')
-        writer.close()
         return
     raise OSError(next(errors), 'injected move failure')
 BoardFiles.move_new = fail_move
 BoardFiles.main()
+import json, pathlib
+index = pathlib.Path(__file__).parent / 'trash' / 'index.json'
+race = index.with_suffix('.race')
+if writer:
+    writer.write(b'-edit')
+    writer.close()
+    # A second instance updates the index while the move is in flight.
+    data = json.loads(index.read_text())
+    data['entries'].append(dict(file='concurrent.json', path='other.json'))
+    index.write_text(json.dumps(data))
+    race.touch()
+elif race.exists():
+    # The first peek has already read its revision. Win the race to commit.
+    race.unlink()
+    data = json.loads(index.read_text())
+    data['entries'].append(dict(file='after-peek.json', path='third.json'))
+    index.write_text(json.dumps(data))
 `)
     }
     if (scenario === 'versions') {
@@ -229,6 +257,30 @@ esac
     for (const file of ['LineField.qml', 'BoardPersistence.qml', 'BoardSession.qml', 'BoardExchange.qml', 'BoardStore.js', 'BoardFiles.sh', 'BoardFiles.py', 'BoardFileProcess.qml', 'BoardProcess.qml',
                         'BoardDocument.qml', 'BoardLibrary.qml'])
       fs.copyFileSync(path.join(__dirname, '..', file), path.join(dir, file))
+    if (scenario === 'persistence') {
+      fs.writeFileSync(path.join(dir, 'rollback.json'), 'before')
+      // Only the isolated helper gets this fault. The new name is visible
+      // but its parent directory cannot confirm the write.
+      fs.renameSync(path.join(dir, 'BoardFiles.py'), path.join(dir, 'real_helper.py'))
+      fs.writeFileSync(path.join(dir, 'BoardFiles.py'), `import os, errno, real_helper
+sync = real_helper.sync_parent
+def fail_visible(path):
+    if path.endswith(('/late-sync.json', '/rollback.json')):
+        raise OSError(errno.EIO, 'injected directory error')
+    sync(path)
+real_helper.sync_parent = fail_visible
+swap = real_helper.exchange_files
+def fail_rollback(src, dst):
+    if dst.endswith('/rollback.json') and open(dst, 'rb').read() == b'visible':
+        raise OSError(errno.EIO, 'injected rollback failure')
+    swap(src, dst)
+real_helper.exchange_files = fail_rollback
+try:
+    real_helper.main()
+except OSError:
+    raise SystemExit(1)
+`)
+    }
     // The scenarios import the repository from two folders up; here it is the
     // folder they run in.
     fs.writeFileSync(path.join(dir, 'shell.qml'), fs.readFileSync(path.join(__dirname, `qml/tst_${scenario}.qml`), 'utf8')

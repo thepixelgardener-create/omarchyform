@@ -67,6 +67,7 @@ ShellRoot {
     property QtObject library: QtObject {
       property bool showing: false
       property string message: ""
+      property string recoveryMessage: ""
     }
     ListModel { id: items }
     ListModel { id: links }

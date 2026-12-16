@@ -60,6 +60,7 @@ ShellRoot {
     readonly property string imagesDir: ctl.dataDir + "/images"
     readonly property string versionsDir: ctl.dataDir + "/versions"
     property var activeBoard: null
+    property QtObject library: QtObject { property string recoveryMessage: "" }
     ListModel { id: items }
     ListModel { id: links }
     function fileCommand(action, args) {
