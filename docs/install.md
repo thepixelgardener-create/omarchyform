@@ -39,21 +39,26 @@ Check the key is free first with `omarchy menu keybindings --print`, and
 validate afterwards with `hyprctl reload && hyprctl configerrors`.
 
 The plugin also ships `hypr/bindings.lua` with that same binding in it, for
-people who would rather load plugin bindings than write their own. Omarchy
-does not read those files on its own — `hyprland.lua` only loads your
-`hypr/bindings.lua` — so add a loader to it once:
+people who would rather load it than write their own. Omarchy does not read
+that file on its own — `hyprland.lua` only loads your `hypr/bindings.lua` — so
+add this to it once:
 
 ```lua
--- Load keybindings shipped by installed Omarchy plugins.
-local plugins = os.getenv("HOME") .. "/.config/omarchy/plugins"
-local found = io.popen("find " .. plugins .. " -maxdepth 3 -name bindings.lua 2>/dev/null")
+-- Load the keybinding shipped by Omarchyform.
+local omarchyform = os.getenv("HOME")
+  .. "/.config/omarchy/plugins/thepixelgardener.omarchyform/hypr/bindings.lua"
+local found = io.open(omarchyform)
 if found then
-  for file in found:lines() do dofile(file) end
   found:close()
+  dofile(omarchyform)
 end
 ```
 
-Use the loader or your own `o.bind`, not both: the same key declared twice is
+An earlier version of this page had a loader that ran the `bindings.lua` of
+every plugin folder. Replace it if you have it: it runs code from plugins you
+installed and never enabled, or have disabled since.
+
+Use this or your own `o.bind`, not both: the same key declared twice is
 declared twice.
 
 ## Updating it

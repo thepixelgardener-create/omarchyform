@@ -873,8 +873,8 @@ try {
 
   {
     // A board in the library keeps earlier versions when the command line
-    // writes it, where the board itself lists them: what a write replaced,
-    // and not one for every write. A board anywhere else has its .bak only.
+    // writes it, where the board itself lists them: what every write replaced,
+    // however soon after the last. A board anywhere else has its .bak only.
     const library = path.join(dir, '.local/share/omarchyform')
     const inside = path.join(library, 'boards', 'kept.json')
     fs.mkdirSync(path.dirname(inside), { recursive: true })
@@ -884,7 +884,8 @@ try {
     assert.equal(add('three').status, 0)
     const kept = path.join(library, 'versions/v1/kept.json')
     const versions = fs.readdirSync(kept)
-    assert.equal(versions.length, 1, 'one version, not one a write: ' + versions)
+    assert.equal(versions.length, 2, 'one for each write: ' + versions)
+    assert.deepEqual(asThePluginWouldLoad(path.join(kept, versions[1])).rows.map(r => r.text), ['one', 'two'])
     assert.match(versions[0], /^\d{8}-\d{6}\.json$/)
     assert.deepEqual(asThePluginWouldLoad(path.join(kept, versions[0])).rows.map(r => r.text), ['one'], 'the board the first write replaced')
     assert.equal(fs.statSync(kept).mode & 0o777, 0o700)
@@ -903,11 +904,55 @@ try {
     fs.renameSync(v1, held)
     fs.symlinkSync(elsewhere, v1)
     assert.equal(run('new', path.join(library, 'boards', 'fresh.json'), '--note', 'x').status, 0, 'the board is still written')
-    assert.equal(add('four').status, 0)
+    const unkept = add('four')
+    assert.equal(unkept.status, 0)
+    assert.match(unkept.out.warning, /no earlier version/)
     assert.equal(fs.readFileSync(path.join(elsewhere, 'fresh.json', 'precious'), 'utf8'), 'not a version', 'nothing outside is cleared')
     assert.deepEqual(fs.readdirSync(elsewhere), ['fresh.json'], 'or kept there')
     fs.unlinkSync(v1)
     fs.renameSync(held, v1)
+
+    // Writing what is already there is not a write: the .bak and the versions
+    // are the board before the last change, and stay so.
+    const count = () => fs.readdirSync(kept).length
+    const backup = path.join(library, 'backups/v2/kept.json.bak')
+    const [bak, had] = [fs.readFileSync(backup, 'utf8'), count()]
+    const idle = pipe(JSON.stringify([{ op: 'move', args: [1, 0, 0] }]), 'apply', inside, '-')
+    assert.equal(idle.status, 0)
+    assert.equal(idle.out.unchanged, true)
+    assert.equal(fs.readFileSync(backup, 'utf8'), bak)
+    assert.equal(count(), had)
+    // Starting over a board of the library keeps what it had.
+    assert.equal(run('new', inside, '--force').status, 0)
+    assert.equal(count(), had + 1)
+
+    // What says which item is an id, and a text is said, not left out.
+    for (const [op, ...args] of [['remove', true], ['remove', null], ['remove', ''], ['setText', 1], ['setText', 1, null], ['link', true, 2]]) {
+      const wrong = pipe(JSON.stringify([{ op, args }]), 'apply', outside, '-')
+      assert.equal(wrong.status, 1, op + ' ' + JSON.stringify(args))
+      assert.match(wrong.out.error, new RegExp('^' + op + ': needs'))
+    }
+
+    // Nothing is read without an end, or from something that is not a file.
+    for (const at of ['/dev/zero', '/dev/tty']) {
+      for (const verb of ['inspect', 'validate', 'apply']) {
+        const endless = pipe('[]', verb, at)
+        assert.equal(endless.status, 1)
+        assert.match(endless.out.error, /cannot read|plain file/)
+      }
+      assert.equal(pipe('', 'apply', outside, at).status, 1, 'nor are operations')
+    }
+    const fifo = path.join(dir, 'pipe.json')
+    assert.equal(spawnSync('mkfifo', [fifo]).status, 0)
+    assert.match(pipe('', 'validate', fifo).out.error, /not a plain file/)
+    const bySubstitution = spawnSync('bash', ['-c', '"$1" "$2" apply "$3" <(echo "[]") --dry-run', '-', process.execPath, cli, outside], { encoding: 'utf8', env })
+    assert.equal(bySubstitution.status, 0, 'a pipe a script hands over is read')
+
+    // One file under two spellings is still the one it came from.
+    const alias = path.join(dir, 'alias')
+    fs.symlinkSync(dir, alias)
+    const spelled = pipe(JSON.stringify([{ op: 'move', args: [1, 9, 9] }]), 'apply', outside, '-', '--out', path.join(alias, 'unkept.json'))
+    assert.equal(spelled.status, 0, 'it is written back, not taken for another board')
     console.log('ok — command line: a library board it writes keeps the version each first write replaced')
   }
 

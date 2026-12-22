@@ -191,6 +191,7 @@ Item {
   function dropIfUnviewed(doc) {
     if (!doc || root.panesViewing(doc).length > 0) return
     root.documents = root.documents.filter(function (d) { return d !== doc })
+    doc.keepIfLost()
     doc.destroy()
   }
 
@@ -236,7 +237,11 @@ Item {
     var other = root.otherOf(pane)
     var shared = other !== null && other.doc === doc
     var open = root.documentAt(path)
-    if (open === doc) return
+    if (open === doc) {
+      // Asked to make the one on screen, which has no file yet.
+      if (fresh && doc.absent) doc.writeBack()
+      return
+    }
     // Nobody else is showing this board and nobody has the other one open: the
     // session's own switch, which saves first, waits for a write in flight and
     // will not walk away from two versions of a board.
@@ -401,7 +406,7 @@ Item {
   property bool stateReady: false
   property bool storageReady: false
   property string startupError: ""
-  readonly property bool startupBusy: initProc.running || migrateProc.running
+  readonly property bool startupBusy: initProc.running || migrateProc.running || stateRead.running
   function retryStartup() {
     if (root.storageReady || root.startupBusy) return
     root.startupError = ""
@@ -513,7 +518,9 @@ Item {
       for (let i = 0; i < root.documents.length; i++) {
         const doc = root.documents[i]
         if (doc.pointerOwner) doc.pointerOwner.finishPointerEdit(true)
-        if (doc === root.activePane.doc) root.activePane.flushSave()
+        // One with nothing on it yet has no file to rename until it is written.
+        if (doc.absent && root.library.promptEntry && root.library.promptEntry.path === doc.currentBoard) doc.writeBack()
+        else if (doc === root.activePane.doc) root.activePane.flushSave()
         else doc.flushSave()
       }
     }
@@ -521,7 +528,7 @@ Item {
   readonly property BoardLibrary library: boardLibrary
 
   function writeState() {
-    if (!root.stateReady) return
+    if (!root.stateReady || root.stateUnread) return
     stateFile.setText(JSON.stringify({
       version: 1,
       lastBoard: root.panes[0].doc ? root.panes[0].doc.currentBoard : "board.json",
@@ -573,6 +580,8 @@ Item {
       if (st.windowMode === undefined) root.windowMode = root.startWindowed
     }
     root.stateReady = true
+    if (root.adoptedNotice !== "") root.activePane.flash(root.adoptedNotice)
+    if (root.stateUnread) root.activePane.flash(root.t("Could not read %1, so it is left as it is and nothing is remembered this time", "state.json"))
     if (root.storageNotice !== "") root.activePane.flash(root.storageNotice)
   }
 
@@ -675,7 +684,7 @@ Item {
   // warn on. False when it stays open.
   function close(force) {
     for (var p = 0; p < root.panes.length; p++)
-      if (root.panes[p].imageBusy) { root.panes[p].flash(root.t("Finishing image export…")); return false }
+      if (force !== true && root.panes[p].imageBusy) { root.panes[p].flash(root.t("Finishing image export…")); return false }
     var unsaved = force === true || !root.opened ? null : root.unsavedPane()
     if (unsaved && !root.leaveWarned) {
       root.leaveWarned = true
@@ -749,7 +758,7 @@ Item {
   // The only way a file name out of a board file becomes a URL to load, and
   // only once the file behind it has been checked (pictureState).
   function imagePath(name) {
-    return root.pictureState(name) === "" ? "file://" + root.imagesDir + "/" + name : ""
+    return root.pictureState(name) === "" ? Store.fileUrl(root.imagesDir + "/" + name) : ""
   }
 
   // Qt reads every byte of a picture it draws, in the shell. The ways a picture
@@ -844,13 +853,10 @@ Item {
   function backupPathFor(relative) {
     return root.backupsDir + "/" + "v2/" + relative + ".bak"
   }
-  readonly property string legacyPath: root.dataDir + "/board.json"
   readonly property string statePath: root.dataDir + "/state.json"
 
   // The boards directory has to exist before the first atomic write, otherwise
-  // the board silently fails to save on a fresh install. A board from before
-  // there were folders is copied in rather than moved, so the old file stays
-  // put as a fallback. Every folder is private (BoardFiles.sh private): made
+  // the board silently fails to save on a fresh install. Every folder is private (BoardFiles.sh private): made
   // 0700 whatever the shell's umask, and one already there made so too, with
   // what is in it, whatever an older version or a sync tool left it as. The
   // shell writes its state, staged imports and the trash index itself, with
@@ -863,10 +869,93 @@ Item {
     onExited: function(code) { root.storageChecked(code) }
   }
 
-  BoardProcess {
+  // What an older version or the last session left outside the boards: the
+  // one board there was before there were folders, and text that was on screen
+  // when the shell took a board down (rescueText). Whatever becomes of either,
+  // the start goes on.
+  BoardFileProcess {
     id: migrateProc
-    command: ["cp", "-n", root.legacyPath, root.boardsDir + "/board.json"]
-    onExited: stateFile.path = root.statePath
+    command: root.fileCommand("adopt", [root.dataDir, root.boardsDir, root.backupsDir, root.versionsDir])
+    stdout: StdioCollector { id: adopted; waitForEnd: true }
+    onExited: {
+      const names = adopted.text.split("\n").filter(function (name) { return name !== "" })
+      if (names.length > 0)
+        root.adoptedNotice = root.t("%1 had changes that were not saved last time · they are in its Earlier versions",
+          names.map(function (name) { return Store.displayName({ path: name, dir: false }) }).join(", "))
+      stateRead.running = true
+    }
+  }
+  property string adoptedNotice: ""
+
+  // The state is read the way a board on disk is, and no more of it than a
+  // board may be: read whole, a file that had grown to gigabytes ended the
+  // shell at every login. One that cannot be read is not written over either.
+  property bool stateUnread: false
+  BoardFileProcess {
+    id: stateRead
+    property int retries: 0
+    command: root.fileCommand("state", [root.statePath])
+    stdout: StdioCollector { id: stateText; waitForEnd: true }
+    onExited: function (code) {
+      if (code !== 0 && stateRead.retries < 2) {
+        stateRead.retries += 1
+        stateRead.running = true
+        return
+      }
+      root.stateUnread = code !== 0
+      stateFile.path = root.statePath
+      root.applyState(code === 0 ? stateText.text.slice(stateText.text.indexOf("\n") + 1) : "")
+    }
+  }
+
+  // Text that is on screen and nowhere else, on its way to a board's earlier
+  // versions: left behind with a board whose file has gone (BoardSession).
+  property var keepQueue: []
+  function keepText(board, text) {
+    root.keepQueue = root.keepQueue.concat([{ board: board, text: text }])
+    root.keepNext()
+  }
+  function keepNext() {
+    if (keepProc.running || root.keepQueue.length === 0) return
+    keepProc.command = root.fileCommand("keep", [root.versionsPathFor(root.keepQueue[0].board), root.versionsDir])
+    keepProc.stdinEnabled = true
+    keepProc.running = true
+  }
+  function keptText(code) {
+    const kept = root.keepQueue[0]
+    root.keepQueue = root.keepQueue.slice(1)
+    if (code !== 0) root.rescueText(kept.board, kept.text)
+    root.activePane.flash(root.t("%1 was gone from disk · what was on screen is in its Earlier versions",
+      Store.displayName({ path: kept.board, dir: false })))
+    root.keepNext()
+  }
+  BoardFileProcess {
+    id: keepProc
+    onStarted: {
+      keepProc.write(root.keepQueue[0].text)
+      keepProc.write("\0")
+      keepProc.stdinEnabled = false
+    }
+    onExited: function (code) { root.keptText(code) }
+  }
+
+  // The shell can take the plugin down at any moment, and does whenever any
+  // plugin's files change. No helper can be waited for by then, so what is not
+  // in its file is written here and now, and the next start files it with the
+  // board's earlier versions (BoardFiles.py, adopt).
+  property int rescues: 0
+  function rescueText(board, text) {
+    rescue.path = root.backupsDir + "/unsaved-" + Date.now() + "-" + (root.rescues++ % 100) + ".txt"
+    rescue.setText(board + "\n" + text)
+  }
+  FileView { id: rescue; preload: false; blockWrites: true; atomicWrites: true; printErrors: false }
+  Component.onDestruction: {
+    for (let d = 0; d < root.documents.length; d++) {
+      const doc = root.documents[d]
+      if (doc.boardLoaded && (doc.waiting || doc.saving || doc.diskChanged || doc.diskLost || doc.saveError !== ""))
+        root.rescueText(doc.currentBoard, doc.fileText())
+    }
+    for (let k = 0; k < root.keepQueue.length; k++) root.rescueText(root.keepQueue[k].board, root.keepQueue[k].text)
   }
 
   // No path until the folders exist and an old single board has been moved
@@ -874,14 +963,14 @@ Item {
   // it is read, and a check of a folder not yet made fails. Read from the
   // start, the state raced the folders on a fresh install, and the first board
   // opened read-only as "goes through a symlink".
+  // Written here and read by stateRead.
   FileView {
     id: stateFile
     path: ""
+    preload: false
     watchChanges: false
     atomicWrites: true
     printErrors: false
-    onLoaded: root.applyState(text())
-    onLoadFailed: root.applyState("")
   }
 
   Component {
@@ -960,6 +1049,7 @@ Item {
 
         Loader {
           anchors.fill: parent
+          focus: true
           sourceComponent: root.stateReady ? boardContent : startupContent
         }
       }

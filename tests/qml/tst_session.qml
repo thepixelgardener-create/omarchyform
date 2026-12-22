@@ -72,6 +72,10 @@ ShellRoot {
     ListModel { id: items }
     ListModel { id: links }
     function resetView() {}
+    function resumeEditing() {}
+    // The window files the text; here it always can.
+    property string kept: ""
+    function keepText(board, text) { ctl.kept = text }
     function writeState() {}
     function recheckPictures(names) {}
     function repaintLinks() {}

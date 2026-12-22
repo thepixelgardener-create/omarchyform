@@ -83,7 +83,7 @@ The trace's third rule is for it.
 | Old board history | Board file → `readFile` → dropped | The edit history Omarchyform 0.4.7 to 0.4.10 kept after a board is parsed with the rest of the file, as any JSON reader parses it, through `parseJson`, and then dropped; it is never evaluated. A key after it counts on any line, so a newer version named there keeps the board read-only and the canvas after it is the canvas. A history that is not JSON, or holds more at once than `parseJson` allows, makes the file unreadable rather than half read. A full one costs about 0.2 s once, until the next save writes the board without it. `tests/suite.js`, `tests/editing.js`, `tests/cli.js`, `tst_legacy.qml`. |
 | The board's language | `~/.config/omarchy/language` → `BoardLanguage.qml` → `i18n/<code>.json` → text on screen | The language file is read for a code alone (`Store.languageCode`: two or three letters and a region, else English), so it never becomes a path of its own. It is read whole, unbounded: it is the user's own setting, one short line Omarchy writes, and anyone who can make it large can as well write the shell's own configuration. A catalog is the plugin's own file, parsed through `parseJson` and passed over if it is not an object. `tests/i18n.js` refuses a catalog entry English does not have, a hole it does not have, a missing plural form, a control character, and markup characters English does not have; where a translation is drawn as markup it is escaped as any text is. What is put into a translation (`%1`) is put in once and never read for holes. |
 | A board's earlier versions | Save → helper `commit` → `versions/v1/<board>/` → `versions`, `restore` → board file | The file a save replaces is copied by the helper, under the board's lock, at most every ten minutes, 40 a board and 64 MiB, oldest first. Ordinary autosaves tolerate a missing history copy. Explicit replacement and restore stop if a required version cannot be kept (exit 11). Names and paths travel on stdin; folders are 0700 and versions 0600. A version is listed by name and size only, and only a name of the helper's own form (`YYYYMMDD-HHMMSS.json`, checked on both sides) is ever sent back. Going back is the helper replacing the board file under the lock, onto the revision the session holds, after keeping the board as it is; the board then reads it through the path every change on disk takes, so it is bounded and filled in as any board is, and unsaved edits become a conflict rather than being overwritten. Links are never followed, and nothing outside the versions folder is moved or removed. `tests/versions-files.py`, `tests/controller.js`, `tests/qml/tst_versions.qml`. |
-| A board drawn from the command line | `render` → loader → staging → Quickshell offscreen → chosen PNG | The board is read and bounded by the loader before anything starts (`boardLimit`, the byte limit), and its pictures go through `checkimages` first; the scene opens only what was cleared. The scene is handed a private staging folder inside the library by its environment: no path or name on a command line. It logs nothing and writes only `out.png` there; the stage is removed whether the run succeeds, is refused or times out, and a killed run's is cleared by the next. `tests/render.js`, `security.js`. |
+| A board drawn from the command line | `render` → loader → staging → Quickshell offscreen → chosen PNG | The board is read and bounded by the loader before anything starts (`boardLimit`, the byte limit), and its pictures go through `checkimages` first; the scene opens only what was cleared, up to eight times an imported board's total, since this process has its memory to itself. The scene is handed a private staging folder inside the library by its environment: no path or name on a command line. It logs nothing and writes only `out.png` there; the stage is removed whether the run succeeds, is refused or times out, and a killed run's is cleared by the next. `tests/render.js`, `security.js`. |
 | Desktop install/open | Opt-in launcher files and summon payload | No automatic install hook; ownership/conflict checks, correct path encoding, no shell interpretation. Desktop tests and manual review. |
 
 ## Cost trace
@@ -105,7 +105,8 @@ one where the input arrives:
 5. **Value.** A number from a board, the clipboard, state or the CLI used as
    an index, a length, a loop bound, a repeat count, a size or an interval.
    No value may decide an array's length or a loop's count: look things up by
-   id in plain objects, and build arrays with `push`. Every range must fit
+   id in a `Store.numberMap()`, never an array or a plain object (below), and
+   build arrays with `push`. Every range must fit
    each type it passes through: a QML `int` wraps past 2,147,483,647, the
    scene graph draws in `float`, and Qt's image sizes are `int`.
 6. **Who reads first.** Qt reads some input before any handler here runs:
@@ -164,6 +165,17 @@ fixtures whose ids ran from 1 did. What node cannot show is the parser: Qt's
 node's does not. And a QML `int` property at 2,147,483,647, plus one, is
 −2,147,483,648.
 
+A plain object is not safe either, which the table's last row hid because its
+key was too large. Qt keeps an object's whole-number keys in one flat array,
+grown to a quarter past the last key, until a key lands so far out that it
+turns sparse. Keys chosen a quarter apart (4095, 5119, 6399, …) never do, and
+two dozen of them ask for 16 GB: measured 2026-12-22 on Qt 6.12.1, a 4 KB board
+with such ids, or an 800-byte one with such names in its JSON, ended the
+shell, and again at each start, since the last board opens by itself.
+`numberMap()` returns an object already made sparse, and `jsonFits` refuses
+number-like names before `JSON.parse` sees them. Names that are merely many
+and different cost quadratic time there, so those are counted too.
+
 ### Board values
 
 What each scalar in a board may be and where it goes, from the first trace on
@@ -172,11 +184,11 @@ new reads it.
 
 | Value | Admitted | Reaches | What its value can cost |
 |---|---|---|---|
-| `id`, connector `from` and `to` | whole numbers 1 to `MAX_ID`, 2,147,483,646; anything else is renumbered on load (`isItemId`) | lookups in plain objects (`idIndex`, marks, duplication's map); the `int` properties `iid`, `cursorId` and `linkingFrom` | Nothing: no array is written at an id (`security.js` refuses one), and each fits an `int`. |
+| `id`, connector `from` and `to` | whole numbers 1 to `MAX_ID`, 2,147,483,646; anything else is renumbered on load (`isItemId`) | lookups in `numberMap()` objects (`idIndex`, marks, duplication's map); the `int` properties `iid`, `cursorId` and `linkingFrom` | Nothing: neither an array nor a plain object is written at an id (`security.js` refuses both), and each fits an `int`. |
 | `nextId` | an id, or one past the largest id on the board | `newIds`; the `int` property `nextId` | Nothing: at most `MAX_ID` + 1, after which new items take the smallest free ids. |
 | `x`, `y` | within `MAX_COORD`, 1,000,000, of the middle; a file's are brought within it on load, and moves, copies, new items and the CLI stop at it (`clampCoord`, `boundedMove`) | position, culling, bounds, fit, arranging, export | Nothing: a 32-bit float holds a position to a sixteenth of a unit there, and bounds, fit and export stay finite. Fit holds zoom between 0.2 and 1, export holds a picture to 4,096 px a side, and culling hides what is off screen. |
-| `w`, `h` | from 60 to `MAX_SIZE`, 100,000; a file's are brought within it on load, and resizing and the CLI stop at it (`clampSize`) | layout, the outline, texture strokes, export | A texture's spacing grows with its item, so it has about 1,000 strokes at most at any size (950 is the most a search of sizes and shapes found), and every outline and texture is finite at the largest size. On the renderer the shell draws with, an item at the largest size draws in a frame (below). Unbounded, an ellipse with a side of about 1e150 or more drew `Infinity` into a ruled, grid or hatch texture path. |
-| `text` | at most 1 MiB | plain-text layout, find | In proportion to its length (the long-note row above). |
+| `w`, `h` | from 60 to `MAX_SIZE`, 100,000; a file's are brought within it on load, and resizing and the CLI stop at it (`clampSize`) | layout, the outline, texture strokes, export | A texture's spacing grows with its item, so it has about 1,000 strokes at most at any size (950 is the most a search of sizes and shapes found), a dashed line has at most 500 dashes, and all of a pane's together have a budget (`DrawBudget.qml`), and every outline and texture is finite at the largest size. On the renderer the shell draws with, an item at the largest size draws in a frame (below). Unbounded, an ellipse with a side of about 1e150 or more drew `Infinity` into a ruled, grid or hatch texture path. |
+| `text` | at most 1 MiB | plain-text layout, find | In proportion to its length (the long-note row above). A note's preview is no longer than its box can show, and all of a pane's together have a budget (`DrawBudget.qml`). The editor's cost grows with the square of the lines and tabs in one paragraph: line separators are handed to it as paragraphs, and past 32,768 tabs in one it does not open. A no-break space is not a break (`hasLongRun`). |
 | `link.label` | optional string in format 9, 64 UTF-16 units per row and 1,280,000 UTF-8 bytes in all | field, list, canvas, PNG, snapshots, clipboard, CLI | [Connector cost trace](#connector-labels--2026-12-13) |
 | `kind`, `tint`, `texture`, `pinned` | one of their known values, else the default | drawing | Nothing. |
 | `src` | a plain image name in this library | picture checks, decoding | The picture rows above. |
@@ -507,9 +519,10 @@ These are review obligations, not claims covered by a green test:
   reads its input through a single non-blocking descriptor capped at 32 MiB
   before parsing and applies a 120-second deadline across both picture checks
   and rendering; and `BoardImage` clears its internal scene when export ends.
-  Other CLI verbs (`inspect`, `validate`, `apply`) still read arbitrary-sized
-  local boards in Node so oversized boards can be diagnosed and repaired, and
-  still refuse to write past 32 MiB. Initial board opening still checks the
+  Other CLI verbs (`inspect`, `validate`, `apply`) read local boards up to
+  256 MiB in Node so oversized boards can be diagnosed and repaired, never from
+  a device or a pipe other than the operations', and still refuse to write
+  past 32 MiB. Initial board opening still checks the
   path and size via `check` before `FileView` reads the private library file.
   Pixel checks cover PNG, GIF, BMP, JPEG and WebP headers, a
   header that does not say the picture's size is refused where it lands as
@@ -1500,3 +1513,76 @@ assumes a persistent filesystem and hardware that honor successful sync
 requests. Pending edits, later writes by other programs, volatile filesystems
 and simultaneous loss of the device holding all copies remain outside this
 guarantee. Different filesystems cannot commit one atomic transaction.
+
+## Whole-tree review — 2026-12-22
+
+Prompted by the marketplace review of `c5529f9`
+([omacom/omarchy-plugin-marketplace#18192](https://github.com/omacom/omarchy-plugin-marketplace/issues/18192#issuecomment-7780549752)),
+which found that purging the trash went into a filesystem mounted inside the
+entry. That is one member of a class: anything recursive that follows the
+tree's names rather than its volume. The class, and then the rest of the
+plugin, was traced again.
+
+**Mounts.** `shutil.rmtree` had five callers: purge, a purged board's
+versions, the history cleared for a new, imported or moved board. A copy to
+another disk and the startup permission repair went through mounts as well.
+Now `remove_tree` is the only recursive delete and only purge calls it.
+`refuse_volumes` reads `/proc/self/mountinfo`, since a folder bound from the
+same filesystem has the same `st_dev`, and compares `st_dev` for btrfs
+subvolumes, before anything is deleted (exit 13). The delete then goes by
+descriptor and checks each folder's `mnt_id`, which covers one mounted after
+the look. The other callers no longer delete: history under a reused name is
+renamed to `versions/replaced/`. Purge removes versions before the board, so a
+failure leaves the entry to purge again. `tests/mounts.py` does this over
+real tmpfs and bind mounts in a namespace of its own, and over a mount table
+that says so where namespaces are off.
+
+**What a file can ask for.** Whole-number ids and names, many names, and
+stacked drawing (above). A picture's pixels said nothing about its decoding:
+a progressive JPEG of thousands of scans, a PNG or GIF whose data stands for
+far more than its size, each kept Qt's one image thread for minutes. The
+`picture` operation counts those from the file's structure (exit 14).
+
+| Fixture | Before | After |
+|---|---|---|
+| 24 ids or names a quarter apart, 0.8 to 4 KB | shell ends, 16 GB asked for | opens in 1 ms, or refused |
+| 110 KB of small objects at key 4095 | 14.5 s | refused, 1 ms |
+| 250 KB of different names | 2.5 s | refused, 12 ms |
+| 50 dashed lines at the largest width | 380 MB, 239 ms frame | 141 MB, 51 ms |
+| 1,000 dotted boxes, 122 KB | 8.7 s, 898 MB | 2.0 s, 281 MB |
+| 1,000 full notes on one spot | 6.6 s, 1.3 GB | 2.4 s, 486 MB |
+| the largest legal board (5,000 items, 20,000 connectors), read | 52 ms | 107 ms |
+
+The drawing rows are the scene graph's own work on Qt's null RHI backend
+(`QT_QUICK_BACKEND=rhi QSG_RHI_BACKEND=null`), which builds every vertex and
+draws none: offscreen, `software` hides what dashes cost.
+
+**Work that could be lost.** Edits on screen when the shell unloaded the
+plugin; what was on screen when the version on disk was taken; typing that a
+reload turned into commands; a board called saved while its file was gone; a
+file too large to copy when it was replaced; a good backup pushed out by an
+empty file or by a write that changed nothing. Each is now kept, or refused
+and said. `tests/keeping.py`, `tests/unload.js`, `tests/controller.js`.
+
+**The fixes, reviewed.** Two reviewers who had not written them went over the
+changes and found eighteen faults, all reproduced and fixed with a test. The
+worst: thinning versions could drop the only copy of work done minutes after
+another version, so only versions less than a minute apart are thinned now; the
+picture checks were themselves slow on a run of `FF` bytes or GIF clear codes;
+a `state.json` that is a link was replaced by the defaults, and is now read
+through the link (`state`, bounded, a plain file only) and never written over
+when it cannot be read; and restoring over a damaged board ended in a conflict
+with nothing on one side of it.
+
+**Still open.** These need the person's own action on a very large board, or
+only cost time, and were left:
+
+- Bringing 2,000 scattered items forward or deleting them holds the shell for
+  15 to 20 s, and undoing a change to 5,000 items about 9 s: every row moved
+  renumbers the ones after it.
+- One paragraph of a megabyte opens in the editor in seconds.
+- Selecting text offers it to the primary selection through Qt, which waits
+  for a reader that asks and does not read. Copying goes through the helper.
+- A file name with a right-to-left override can look like another in a prompt.
+- Not tried: a real GPU, network and FUSE filesystems, power actually lost,
+  input methods, and Qt versions other than 6.12.1.

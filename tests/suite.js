@@ -160,6 +160,7 @@ function tests(S) {
       eq(S.safeRelative(bad), false, String(bad))
     eq(S.safeRelative("work/hello world.json"), true)
     eq(S.nameIsValid("a\nb"), false)
+    for (const bad of ["\\a", "a\\b"]) eq(S.nameIsValid(bad), false, bad)
     const raw = {entries:[null, {file:"../boards",path:"ok.json"}, {file:"safe",path:"../outside"},
       {file:"valid",path:"work/a.json"}]}
     eq(S.trashEntriesOf(raw), [{file:"valid",path:"work/a.json",dir:false,at:""}])
@@ -347,7 +348,7 @@ function tests(S) {
     eq(S.jsonFits("[" + zeros(N / 2) + ",[" + zeros(N / 2) + "]]"), false,
        "an array still open counts toward the one inside it")
     eq(S.jsonFits("[[" + zeros(N / 2) + "],[" + zeros(N / 2) + "]]"), true, "one already closed does not")
-    eq(S.jsonFits("{" + Array.from({ length: N + 5 }, (_, i) => `"k${i}":0`).join(",") + "}"), true,
+    eq(S.jsonFits("{" + Array.from({ length: N + 5 }, (_, i) => `"k${i % 30}":0`).join(",") + "}"), true,
        "an object's members are not held")
     eq(S.jsonFits("[" + Array.from({ length: N / 4 }, () => "{\"a\":1,\"b\":2}").join(",") + "]"), true,
        "and nor are the commas inside the objects in an array")
@@ -375,6 +376,25 @@ function tests(S) {
     eq(S.jsonFits("[".repeat(1024) + zeros(N - 1023)), true, "as deep as it goes, holding up to the limit")
     eq(S.jsonFits("[".repeat(1100) + "0,0"), true,
        "a text with few commas and brackets is settled by counting them, not walked: the parser refuses this itself")
+    // Different names, whole numbers for names, and everything made in all.
+    const names = (n, f) => Array.from({ length: n }, (_, i) => f(i)).join(",")
+    const M = S.MAX_JSON_NAMES
+    for (const [what, f] of [["", i => `"k${i}":0`], ["in objects of their own", i => `"a":{"k${i}":0}`],
+      ["with room before the colon", i => `"k${i}" \n:0`], ["with an escaped quote", i => `"k${i}\\"same":0`],
+      ["ending in a backslash", i => `"k${i}\\\\":0`]]) {
+      eq(S.jsonFits("{" + names(M + 1, f) + "}"), false, "too many different names " + what)
+      eq(S.jsonFits("{" + names(M / 2 - 1, f) + "}"), true, "fewer " + what)
+    }
+    eq(S.jsonFits(JSON.stringify([names(M * 2, i => `"k${i}":0`)])), true, "names in a string are text")
+    for (const key of ["4095", "0", "\\u0034095", "40\\u003995"])
+      eq(S.jsonFits(`{"x":{"${key}" :0}}`), false, "a whole number for a name: " + key)
+    for (const fine of ['{"4095a":0}', '{"a":"4095"}', '["4095"]', '{"a":"\\"4095\\":0"}', '{"-1":0}'])
+      eq(S.jsonFits(fine), true, fine)
+    const lists = Math.ceil(S.MAX_JSON_MADE / 90000)
+    eq(S.jsonFits("[" + Array(lists).fill("[" + Array(90000).fill("{}").join(",") + "]").join(",") + "]"), false, "too much made in all")
+    const moves = '{"moves":[' + Array(2000).fill('{"id":7,"x":1,"y":2}').join(",") + "]}"
+    eq(S.jsonFits('{"history":[' + Array(500).fill(moves).join(",") + "]}"), true, "a full history of an older version is read")
+    eq(S.admitBoard('{"kind":"omarchyform.board","x":{"4095":0},"items":[]}').refused, S.TOO_LONG_LIST)
     eq(S.jsonFits(""), true)
     eq(S.jsonFits(undefined), true, "anything else is the parser's to refuse")
     // parseJson is JSON.parse, refusing what would not fit the way it refuses
@@ -385,7 +405,7 @@ function tests(S) {
     ok(threw instanceof SyntaxError, "it throws a SyntaxError")
     // A board that is refused reads as none, and says why.
     eq(S.readFile(JSON.stringify({ version: 5, items: [], links: [], extra: new Array(N + 1).fill(0) })), null)
-    eq(S.TOO_LONG_LIST, "has a list too long to read")
+    eq(S.TOO_LONG_LIST, "is built in a way that is not safe to read")
   })
 
   test("a paste into a field fits whole or not at all, and one-line fields fold line breaks", () => {
@@ -407,6 +427,25 @@ function tests(S) {
     eq(S.hasLongRun("a few words, then " + "y".repeat(S.LONG_RUN) + " and more"), true, "anywhere in the note")
     eq(S.hasLongRun("x".repeat(200) + "\n" + "x".repeat(200)), false, "a line break is somewhere to break")
     eq(S.hasLongRun(undefined), false)
+    for (const glue of ["\u00a0", "\u202f", "\u2007", "\ufeff", "\u2060"]) {
+      eq(S.hasLongRun(("ab" + glue).repeat(100)), true, "a no-break space is not a line break")
+      eq(S.hasLongRun(("ab" + glue + " ").repeat(5000)), false)
+    }
+    // Every length and place, against the plain way of asking.
+    for (let i = 0; i < 400; i++) {
+      const text = " ".repeat(i % 7) + "x".repeat(i) + " " + "y".repeat((i * 37) % 300) + "\n" + "z".repeat((i * 91) % 270)
+      eq(S.hasLongRun(text), /[^ \n]{256}/.test(text), "run " + i)
+    }
+    eq(S.tooManyTabs("\t".repeat(S.MAX_PARAGRAPH_TABS)), false)
+    eq(S.tooManyTabs("a" + "\t".repeat(S.MAX_PARAGRAPH_TABS + 1)), true)
+    eq(S.tooManyTabs(("\t".repeat(1000) + "\n").repeat(100)), false, "one line at a time")
+    for (const code of [9, 10, 11, 12, 13, 32, 0x1680, 0x2000, 0x2006, 0x2008, 0x200a, 0x2028, 0x2029, 0x205f, 0x3000]) {
+      const half = "x".repeat(S.LONG_RUN - 1)
+      eq(S.hasLongRun(half + String.fromCharCode(code) + half), false, "breaks at " + code.toString(16))
+    }
+    for (const code of [0xa0, 0x2007, 0x202f, 0x2060, 0xfeff])
+      eq(S.hasLongRun("x" + String.fromCharCode(code).repeat(S.LONG_RUN)), true, "does not break at " + code.toString(16))
+    eq(S.editorText("a\u2028b\u2029c\u000bd\ne\t\u00a0f"), "a\nb\nc\nd\ne\t\u00a0f")
   })
 
   test("ID repair reserves IDs used by later items", () => {
@@ -1347,6 +1386,45 @@ function tests(S) {
     eq(S.notePreview(undefined), "")
     eq(S.notePreview("x".repeat(4001)).length, 4000)
     ok(!S.COMMANDS.some(c => c.needs === "typing"), "no formatting commands remain")
+    // No more than can show in the box, and never half a character.
+    ok(S.previewLimit(180, 140, 14) < 2000)
+    ok(S.previewLimit(180, 140, 14) >= 180 / 14 * 10, "ten of the narrowest letters to an em")
+    eq(S.previewLimit(100000, 100000, 14), S.NOTE_PREVIEW_LIMIT)
+    eq(S.previewLimit(180, 140, 0), S.NOTE_PREVIEW_LIMIT)
+    eq(S.notePreview("a😀b", 2), "a")
+    eq(S.notePreview("a😀b", 3), "a😀")
+  })
+
+  test("what a pane draws is bounded together", () => {
+    eq(S.thinning(S.STROKE_BUDGET, S.STROKE_BUDGET), 0)
+    for (const over of [1.01, 2, 3.9, 4, 4.1, 100, 900]) {
+      const step = S.thinning(S.STROKE_BUDGET * over, S.STROKE_BUDGET)
+      ok(step > 0 && over / Math.pow(2, step) <= 1.0001, over + " needs " + step)
+    }
+    const drawn = (texture, w, h, thin) => (S.texturePath("rect", texture, w, h, 0, thin).match(/M /g) || []).length
+    for (const texture of ["ruled", "grid", "dots", "hatch"]) {
+      for (const [w, h] of [[220, 160], [900, 900], [3000, 400]]) {
+        const counted = S.strokeCount("rect", texture, w, h, 2), full = drawn(texture, w, h)
+        ok(full <= counted * 1.25 + 2, texture + " is counted: " + full + " of " + counted)
+        ok(drawn(texture, w, h, 4) <= full / 16 * 2 + 4, texture + " thins")
+      }
+    }
+    for (const length of [10, 1000, 7000, 141421]) {
+      const [on, off] = S.dashes(length, 2)
+      ok(length / ((on + off) * 2) <= S.MAX_DASHES * 1.001, "a line has at most so many dashes")
+      ok(on >= 4 && Math.abs(on / off - 4 / 3) < 1e-9)
+    }
+    eq(S.dashes(1000, 2).join(), "4,3", "an ordinary line is dashed as it always was")
+    eq(S.strokeCount("dashed-line", "plain", 100000, 100000, 2), S.MAX_DASHES)
+    eq(S.strokeCount("arrow", "dots", 100, 100, 2), 0)
+    eq(S.strokeCount("rect", "plain", 100, 100, 2), 0)
+    // By hand: 700 long is 50 dashes of 14, and twice the limit's length is
+    // dashed twice as long. 1,600 by 900 has a step of 40.
+    eq([S.strokeCount("dashed-line", "plain", 420, 560, 2), S.strokeCount("dashed-line", "plain", 420, 560, 0)], [50, 100])
+    eq([S.dashes(14000, 2), S.dashes(14000, 2, 1), S.dashes(7000, 0)], [[8, 6], [16, 12], [8, 6]])
+    eq(["dots", "ruled", "grid", "hatch"].map(t => S.strokeCount("rect", t, 1600, 900, 2)), [900, 23, 63, 85])
+    eq([S.strokeCount("rect", "dots", 0, 100, 2), S.strokeCount("rect", "dots", 100, 0, 2), S.strokeCount("image", "dots", 100, 100, 2)], [0, 0, 0])
+    eq(S.previewLimit(140, 28, 14), 400, "a hundred letters on each of two lines and two more")
   })
 
   // Drawing a connector is three operations wearing one keystroke. The line
@@ -2581,6 +2659,23 @@ function tests(S) {
         eq(S.utf8Bytes(s, exact), exact, "stopAfter at exact length returns exact")
       }
     }
+  })
+
+  test("names: what is on disk is listed, long ones have a lock, and none is half a character", () => {
+    // A lock is named after its board, and a name of 60 letters outside ASCII
+    // is longer than a file name can be once it is encoded.
+    eq(S.lockKey("work/a b.json"), "work%2Fa%20b.json", "a short one is as it was: both writers must agree")
+    const long = "ü".repeat(100) + ".json", key = S.lockKey(long)
+    ok(key.length <= 240 && /^[\x20-\x7e]+$/.test(key) && key.indexOf("/") < 0, key.length)
+    eq(S.lockKey(long), key)
+    ok(S.lockKey("ü".repeat(100) + "2.json") !== key, "and one that differs past the cut has its own")
+    for (const good of ["a.json", "back\\slash.json", "😀.json", "..."]) ok(S.segmentIsValid(good), good)
+    for (const bad of ["", ".", "..", "a/b", "a\nb", "a\u0000", "\ud800.json"]) ok(!S.segmentIsValid(bad), JSON.stringify(bad))
+    eq(S.wholeText("a\ud800b\udc00c😀"), "a\ufffdb\ufffdc😀")
+    eq(S.wholeText("\udc00\udc01😀\ud800\ud800"), "\ufffd\ufffd😀\ufffd\ufffd")
+    eq(S.fileUrl("/home/a#b?c%20d é/x.png"), "file:///home/a%23b%3Fc%2520d%20%C3%A9/x.png")
+    const listing = Array.from({ length: S.MAX_LISTED + 5 }, (_, i) => "f\tb" + i + ".json").join("\n")
+    eq(S.parseListing(listing).length, S.MAX_LISTED)
   })
 
   return t

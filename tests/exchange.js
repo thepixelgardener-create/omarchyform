@@ -113,7 +113,7 @@ for (const operation of ['publish', 'copy', 'export']) {
     assert.equal(c.staged.length, 0, 'nothing of it is staged')
   }
   for (const [raw, says] of [
-    ['{"version":5,"items":[],"links":[' + '0,'.repeat(100000) + '0]}', 'That board has a list too long to read'],
+    ['{"version":5,"items":[],"links":[' + '0,'.repeat(100000) + '0]}', 'That board is built in a way that is not safe to read'],
     ['not a board', 'That file is not a supported board']]) {
     const c = fixture()
     c.exchange.importBytes.text = raw
@@ -198,7 +198,7 @@ for (const code of [7, 10, 12, 1]) {
   c.exchange.pastePane = { currentBoard: 'x.json', docSerial: 0,
     stillShows(board, shown) { return board === this.currentBoard && shown === this.docSerial } }
   c.exchange.grabbed = { text: '' }
-  c.exchange.clipboard = { running: false }
+  c.exchange.clipboard = { running: false }; c.exchange.pasteWaits = false
   c.exited('imageGrab', 9)
   const said = c.signals[c.signals.length - 1]
   assert.equal(said.name, 'failed')
@@ -238,7 +238,7 @@ for (const [code, says] of [[9, /carries compressed text.*nothing was imported/]
   c.b.fileCommand = (op, args) => [op, ...args]
   c.b.stillShows = (board, shown) => board === c.b.currentBoard && shown === c.b.docSerial
   c.b.report = (message, kind) => paneBReports.push({ message, kind })
-  c.exchange.clipboard = { running: false }
+  c.exchange.clipboard = { running: false }; c.exchange.pasteWaits = false
   c.exchange.imageGrab = { running: false, command: [] }
   c.exchange.grabbed = { text: '' }
   c.exchange.paste(c.b)

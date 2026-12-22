@@ -8,6 +8,7 @@ import "BoardStore.js" as Store
 Item {
   id: persistence
   property bool busy: false
+  property bool interrupted: false
   property string target: ""
   property string contents: ""
   property string boardRoot: ""
@@ -101,6 +102,17 @@ Item {
     }
     onExited: function(code) {
       if (code === 127) { persistence.fail(persistence.t("Could not start the filesystem helper; install Python 3 and retry")); return }
+      // Ended before it could answer. The board may be written or not, so what
+      // is there is read and compared, as when somebody else wrote it. Twice
+      // running, it is a failure to be told about.
+      if (code >= 128 && !persistence.interrupted) {
+        persistence.interrupted = true
+        persistence.busy = false
+        persistence.stale(persistence.target, "")
+        return
+      }
+      if (code >= 128) { persistence.interrupted = false; persistence.fail(persistence.t("The filesystem helper was stopped before it finished; check the board on disk")); return }
+      persistence.interrupted = false
       if (code === 7) {
         // A third writer may have won the rollback. The first line is
         // still the revision to compare. Any remainder names the other file.
@@ -133,8 +145,12 @@ Item {
         return
       }
       if (code !== 0) { persistence.fail(persistence.t("Could not replace the board; the version on disk is untouched")); return }
+      // The revision, and after it where the file that was replaced went when
+      // it was too large to be copied into the backups.
+      const kept = committed.text.indexOf("\n")
+      if (kept >= 0) persistence.recovery(persistence.t("The file this replaced was too large to back up — it is at %1", committed.text.slice(kept + 1)))
       persistence.busy = false
-      persistence.completed(persistence.target, persistence.contents, committed.text)
+      persistence.completed(persistence.target, persistence.contents, kept < 0 ? committed.text : committed.text.slice(0, kept))
     }
   }
 }

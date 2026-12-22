@@ -109,7 +109,7 @@ ShellRoot {
     // helper's checkimages has found it fit. The command line asked before
     // this started, and anything it did not clear is drawn as a missing one.
     function imagePath(name) {
-      return holder.pictureState(name) === "" ? "file://" + render.job.imagesDir + "/" + name : ""
+      return holder.pictureState(name) === "" ? Store.fileUrl(render.job.imagesDir + "/" + name) : ""
     }
     // A picture made here is said in English, as the command line itself
     // speaks: it answers a program, and what is in the file is the board.

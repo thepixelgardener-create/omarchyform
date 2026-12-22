@@ -75,13 +75,24 @@ function aside(file, kind) {
 
 const S = loadStore()
 
+// Whatever this makes is the person's own, however open their umask is.
+process.umask(0o077)
+
 function die(message, detail) {
   answer({ ok: false, error: message, detail: detail === undefined ? null : detail })
   process.exit(1)
 }
 
+// All of it: a pipe takes what it has room for and says how much that was.
 function answer(value) {
-  fs.writeSync(1, JSON.stringify(value, null, 2) + "\n")
+  let left = Buffer.from(JSON.stringify(value, null, 2) + "\n")
+  while (left.length) {
+    try { left = left.subarray(fs.writeSync(1, left)) }
+    catch (error) {
+      if (error.code !== "EAGAIN") throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)
+    }
+  }
 }
 
 // Every failure is meant to be refused by name before it can throw. One that
@@ -133,36 +144,45 @@ function parseFlags(args, verb, flags, valued) {
 // next free id: exactly what the plugin holds, minus the camera and what is
 // selected.
 
-function readText(file) {
-  try { return fs.readFileSync(file, "utf8") }
-  catch (error) { die("cannot read " + file, error.code || String(error)) }
-}
+// A board past the size the board opens can still be looked at and repaired
+// here, up to this. Nothing is read without an end: a device or a pipe that
+// never stops would take the machine's memory.
+const MAX_READ_BYTES = 256 * 1024 * 1024
 
-// Bounded single-descriptor read for render: refuses non-regular files and
-// oversized boards before allocating more than the board byte cap.
-function readTextBounded(file, maxBytes) {
+function readText(file) { return readTextBounded(file, MAX_READ_BYTES, "more than 256 MB") }
+
+// Bounded single-descriptor read: refuses non-regular files and oversized
+// boards before allocating more than the cap. `piped` is for what a script
+// hands over, "-" being standard input, which may be a pipe.
+function readTextBounded(file, maxBytes, tooLarge = S.TOO_LARGE, piped = false) {
   let fd = -1
   try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK)
+    fd = piped && file === "-" ? 0 : fs.openSync(file, fs.constants.O_RDONLY | (piped ? 0 : fs.constants.O_NONBLOCK))
     const info = fs.fstatSync(fd)
-    if (!info.isFile()) die(file + " is not a plain file")
-    if (info.size > maxBytes) die(file + " is " + S.TOO_LARGE)
+    if (!info.isFile() && !(piped && (fd === 0 || info.isFIFO()))) die(file + " is not a plain file")
+    if (info.isFile() && info.size > maxBytes) die(file + " is " + tooLarge)
     const chunks = []
     let total = 0
     const buf = Buffer.allocUnsafe(65536)
     while (true) {
       const want = Math.min(buf.length, maxBytes - total + 1)
-      const n = fs.readSync(fd, buf, 0, want, null)
+      let n
+      try { n = fs.readSync(fd, buf, 0, want, null) }
+      catch (error) {
+        if (error.code !== "EAGAIN") throw error
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)
+        continue
+      }
       if (n === 0) break
       total += n
-      if (total > maxBytes) die(file + " is " + S.TOO_LARGE)
+      if (total > maxBytes) die(file + " is " + tooLarge)
       chunks.push(Buffer.from(buf.subarray(0, n)))
     }
     return Buffer.concat(chunks, total).toString("utf8")
   } catch (error) {
     die("cannot read " + file, error.code || String(error))
   } finally {
-    if (fd >= 0) try { fs.closeSync(fd) } catch {}
+    if (fd > 0) try { fs.closeSync(fd) } catch {}
   }
 }
 
@@ -200,8 +220,9 @@ function readBoard(file) {
   // The revision first: what is read is a version of the file, and a write
   // later on has to be able to say which version it was working from.
   const revision = revisionOf(file)
-  const { data, items, links, version } = loadBoard(file, readText(file))
-  return { items, links, nextId: S.nextFreeId(items, data.nextId), version, revision }
+  const text = readText(file)
+  const { data, items, links, version } = loadBoard(file, text)
+  return { items, links, nextId: S.nextFreeId(items, data.nextId), version, revision, text }
 }
 
 // The board may be open in the shell, which watches the file and reads it when
@@ -218,10 +239,14 @@ function writeBoard(board, file, expected, dryRun = false, fresh = false) {
   const bytes = Buffer.byteLength(text)
   if (bytes > S.MAX_BOARD_BYTES)
     die(file + " would be " + S.TOO_LARGE, "the board opens no larger than that; nothing was written")
-  if (dryRun) return bytes
+  if (dryRun) return { bytes }
+  // Nothing changed is nothing written: writing it again would put the same
+  // board in the place of the one kept before it.
+  if (expected && expected !== "-" && text === board.text) return { bytes, unchanged: true }
   const target = path.resolve(file)
-  // What this replaces is kept as an earlier version when the last one kept
-  // is ten minutes old or more, as it is when the board saves itself.
+  // What this replaces is kept as an earlier version, however recent the last
+  // one is: a script can write a board many times in the ten minutes the board
+  // itself leaves between two.
   // Library writes confine board, backup and version paths to their library
   // roots, just as the shell does: none of the folders on the way may be a link.
   const versions = aside(target, "versions")
@@ -232,9 +257,14 @@ function writeBoard(board, file, expected, dryRun = false, fresh = false) {
     for (const dir of [boardRoot, backupRoot, versionsRoot]) if (dir) ensureDirectory(dir)
   } catch (error) { die("cannot prepare the board library", error.code || String(error)) }
   const effectiveExpected = expected === undefined ? "-" : expected
-  const written = helper("commit",
+  const commit = keeping => helper("commit",
     [target, aside(target, "backup"), aside(target, "lock"), effectiveExpected,
-     boardRoot, backupRoot, versions, versionsRoot, fresh ? "fresh" : "spaced"], text)
+     boardRoot, backupRoot, versions, versionsRoot, keeping], text)
+  let written = commit(fresh ? "fresh" : versions ? "always" : "spaced")
+  // No earlier version could be kept, and nothing has been written yet. The
+  // .bak still is, as for a board anywhere else, so it goes ahead and says so.
+  const unkept = written.status === 11
+  if (unkept) written = commit("spaced")
   if (written.status === 7 && written.stdout.includes("\n"))
     die(file + " changed during write", "check the recovery file at " + written.stdout.slice(written.stdout.indexOf("\n") + 1))
   if (written.status === 7)
@@ -254,7 +284,10 @@ function writeBoard(board, file, expected, dryRun = false, fresh = false) {
     die(file + " changed during write and rollback failed", "check the recovery file at " + written.stdout)
   if (written.status !== 0)
     die("cannot write " + file, (written.stderr || "").trim() || "exit " + written.status)
-  return bytes
+  // One too large to be copied is not thrown away: it was moved, to here.
+  const kept = written.stdout.split("\n")[1]
+  return { bytes, ...(kept ? { replacedKeptAt: kept } : {}),
+           ...(unkept ? { warning: "no earlier version could be kept; what was replaced is only in its backup" } : {}) }
 }
 
 function syncDirectory(directory) {
@@ -284,6 +317,15 @@ function ensureDirectory(directory) {
   }
 }
 
+// The same file under two spellings is one file.
+function isSameFile(a, b) {
+  if (path.resolve(a) === path.resolve(b)) return true
+  try {
+    const one = fs.statSync(a, { bigint: true }), other = fs.statSync(b, { bigint: true })
+    return one.dev === other.dev && one.ino === other.ino
+  } catch { return false }
+}
+
 function rowOf(board, id) {
   for (let i = 0; i < board.items.count; i++)
     if (board.items.get(i).iid === Number(id)) return i
@@ -291,6 +333,8 @@ function rowOf(board, id) {
 }
 
 function mustRow(board, id, what) {
+  // true is 1 to Number, and null 0: neither names an item.
+  if (typeof id !== "number" && !(typeof id === "string" && /^[0-9]+$/.test(id))) die(`${what}: needs an item's id`)
   const at = rowOf(board, id)
   if (at < 0) die(`${what}: no item with id ${id}`)
   return at
@@ -336,6 +380,7 @@ const OPS = {
     args: "id, text",
     does: "replace what an item says",
     run(board, a) {
+      if (a[1] === undefined || a[1] === null) die("setText: needs the text; an empty string clears it")
       board.items.setProperty(mustRow(board, a[0], "setText"), "itext", noteText(a[1], "setText"))
       return { changed: Number(a[0]) }
     }
@@ -413,7 +458,7 @@ const OPS = {
     does: "take an item off the board, and every connector touching it",
     run(board, a) {
       const id = Number(a[0])
-      const at = mustRow(board, id, "remove")
+      const at = mustRow(board, a[0], "remove")
       // A line glued to it stays where it is, unglued.
       S.unglueFrom(board.items, [at])
       board.items.remove(at)
@@ -429,7 +474,7 @@ const OPS = {
     does: "join two items, pointing at the second",
     run(board, a) {
       const from = Number(a[0]), to = Number(a[1])
-      mustRow(board, from, "link"); mustRow(board, to, "link")
+      mustRow(board, a[0], "link"); mustRow(board, a[1], "link")
       if (from === to) die("link: an item cannot point at itself")
       for (let i = 0; i < board.links.count; i++) {
         const link = board.links.get(i)
@@ -497,8 +542,8 @@ function verbNew(args) {
   opts.all("--note").forEach((text, i) => OPS.add.run(board, ["note", i * 260, 0, 220, 160, text]))
   // Nothing is expected to be there. With --force, whatever is there is what
   // this was told to replace.
-  const bytes = writeBoard(board, file, force ? "-" : "", false, true)
-  answer({ ok: true, file, items: board.items.count, bytes })
+  const written = writeBoard(board, file, force ? "-" : "", false, !force)
+  answer({ ok: true, file, items: board.items.count, ...written })
 }
 
 function verbInspect(args) {
@@ -526,7 +571,8 @@ function verbValidate(args) {
   const file = args.shift()
   if (!file) die("validate: needs a board to read")
   parseFlags(args, "validate", [])
-  const { data, items, links, version } = loadBoard(file, readText(file))
+  const text = readText(file)
+  const { data, items, links, version } = loadBoard(file, text)
   // What loading had to repair. A board is hand-editable and shareable, so
   // this is the difference between what is on disk and what would be drawn.
   const repairs = []
@@ -549,7 +595,7 @@ function verbValidate(args) {
   if (crowded !== "") warnings.push(`it ${crowded}; the board opens read-only until there are fewer`)
   const labels = S.linkLabelLimit(data.links)
   if (labels) warnings.push(`it ${labels}; the board opens read-only until the labels are shorter`)
-  if (fs.statSync(file).size > S.MAX_BOARD_BYTES)
+  if (Buffer.byteLength(text) > S.MAX_BOARD_BYTES)
     warnings.push(`it is ${S.TOO_LARGE}; the board opens read-only until it is smaller`)
   answer({ ok: true, file, version, items: items.count, links: links.count, repairs, warnings })
 }
@@ -562,9 +608,7 @@ function verbApply(args) {
     "--out": { missing: "apply: --out needs a file to write to", isPath: true }
   })
   const out = opts.get("--out") !== undefined ? opts.get("--out") : file
-  let raw
-  try { raw = source === "-" ? fs.readFileSync(0, "utf8") : fs.readFileSync(source, "utf8") }
-  catch (error) { die("cannot read operations from " + source, error.code || String(error)) }
+  const raw = readTextBounded(source, MAX_READ_BYTES, "more than 256 MB", true)
   let ops
   try { ops = JSON.parse(raw) }
   catch (error) { die("the operations are not JSON") }
@@ -585,16 +629,16 @@ function verbApply(args) {
   // version it was read from. Writing to another path refuses to overwrite an
   // existing file unless --force is given, and never lets the output's backup
   // clobber the input file.
-  const sameFile = path.resolve(out) === path.resolve(file)
-  if (!sameFile && path.resolve(aside(out, "backup")) === path.resolve(file))
+  const sameFile = isSameFile(out, file)
+  if (!sameFile && isSameFile(aside(out, "backup"), file))
     die("apply: --out backup would overwrite the input file", out)
   const force = opts.has("--force")
   const expected = force ? "-" : (sameFile ? board.revision : "")
   const dryRun = opts.has("--dry-run")
   if (sameFile && !force && !dryRun && S.revisionBytes(board.revision) > S.MAX_BOARD_BYTES)
     die(file + " is too large to back up", "use --out to keep the original, or --force to replace it without a backup")
-  const bytes = writeBoard(board, out, expected, dryRun, !sameFile && !force)
-  answer({ ok: true, file: dryRun ? file : out, ...(dryRun ? { dryRun } : { bytes }),
+  const written = writeBoard(board, out, expected, dryRun, !sameFile && !force)
+  answer({ ok: true, file: dryRun ? file : out, ...(dryRun ? { dryRun } : written),
     applied: results, items: board.items.count, links: board.links.count })
 }
 
@@ -644,6 +688,11 @@ const RENDER_EXITS = {
 // A board at every limit is drawn in well under this; past it something is
 // stuck, and the answer says so rather than waiting.
 const RENDER_MS = 120000
+// Settings for the desktop's own Qt programs, such as QT_SCALE_FACTOR or a
+// debugger's port, are not for this one. Where Qt's own files are is.
+function quietEnvironment() {
+  return Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(QT|QS|QSG|QML\d?|QUICKSHELL)_/.test(name) || /_PATH$/.test(name)))
+}
 let renderDeadline = 0
 
 // Which of a board's pictures may be opened: "" for one found fit, and why
@@ -661,7 +710,26 @@ function checkedPictures(rows, imagesDir) {
   const answers = out.status === 0 ? S.pictureAnswers(out.stdout || "") : Object.create(null)
   for (const name of names)
     states[name] = Object.prototype.hasOwnProperty.call(answers, name) ? answers[name].refused : "could not be checked"
+  // And together: each is fit to draw alone, and a thousand items showing it
+  // are not. Eight times what a board may bring in with it, since the board
+  // itself shows more than that, and this process has its memory to itself.
+  const drawn = rows.filter(row => row.kind === "image" && states[row.src] === "").map(row => row.src + "\n")
+  if (drawn.length) {
+    const budget = spawnSync("bash", [PICTURE_HELPER, "imagebudget", imagesDir, "8"],
+      { encoding: "utf8", input: drawn.join(""), timeout: remaining })
+    if (budget.status !== 0) die("the pictures on this board are too much to draw together", "draw it in parts, with --only")
+  }
   return states
+}
+
+// Nothing here is emptied through a mount, wherever one was put.
+function removeStage(folder) {
+  if (!fs.lstatSync(folder).isDirectory()) return
+  const real = fs.realpathSync(folder)
+  const points = fs.readFileSync("/proc/self/mountinfo", "utf8").trim().split("\n")
+    .map(line => line.split(" ")[4].replace(/\\([0-7]{3})/g, (_, code) => String.fromCharCode(parseInt(code, 8))))
+  if (points.some(point => point === real || point.startsWith(real + "/"))) return
+  fs.rmSync(folder, { recursive: true, force: true })
 }
 
 // The size a PNG says it is, or null for a file that is not one.
@@ -675,6 +743,14 @@ function pngSize(file) {
     if (read < 24) return null
   } catch { return null }
   if (head.subarray(0, 8).toString("latin1") !== "\x89PNG\r\n\x1a\n" || head.subarray(12, 16).toString("latin1") !== "IHDR") return null
+  // To its last chunk: a disk that fills while the picture is written leaves
+  // the start of one, and Qt says it saved it.
+  const tail = Buffer.alloc(12)
+  try {
+    const fd = fs.openSync(file, "r")
+    try { fs.readSync(fd, tail, 0, 12, Math.max(24, fs.fstatSync(fd).size - 12)) } finally { fs.closeSync(fd) }
+  } catch { return null }
+  if (tail.toString("hex") !== "0000000049454e44ae426082") return null
   return { width: head.readUInt32BE(16), height: head.readUInt32BE(20) }
 }
 
@@ -726,6 +802,7 @@ function verbRender(args) {
   try { there = fs.lstatSync(target) } catch { /* nothing there */ }
   if (there && !there.isFile()) die(out + " is not a plain file", "the picture is written only as a file of its own")
   if (there && there.nlink > 1) die(out + " has other names", "it may be the board, or something else; nothing was written")
+  if (there && isSameFile(target, file)) die("the picture cannot be written over the board")
   if (there && !force) die(out + " exists", "pass --force to write over it")
   const colors = opts.get("--colors") !== undefined ? opts.get("--colors") : "light"
   if (!S.exportPalette(colors)) die(`there is no palette ${colors}`, Object.keys(S.EXPORT_PALETTES))
@@ -751,7 +828,8 @@ function verbRender(args) {
   if (!rows.length) die("there is nothing on the board to draw")
 
   const imagesDir = path.join(LIBRARY, "images")
-  const pictures = checkedPictures(rows, imagesDir)
+  // Only what is drawn is opened, and only that is held to the limit.
+  const pictures = checkedPictures(S.cropRows(rows, only).draw, imagesDir)
   const staging = path.join(LIBRARY, "render")
   const made = helper("private", [LIBRARY, staging])
   if (made.status !== 0 && made.status !== 4) die("cannot make a private folder to draw in", staging)
@@ -759,7 +837,7 @@ function verbRender(args) {
   // next one, once it is too old to be a run still going.
   for (const name of fs.readdirSync(staging)) {
     const stale = path.join(staging, name)
-    try { if (name.startsWith("job-") && Date.now() - fs.statSync(stale).mtimeMs > 2 * RENDER_MS) fs.rmSync(stale, { recursive: true, force: true }) }
+    try { if (name.startsWith("job-") && Date.now() - fs.lstatSync(stale).mtimeMs > 2 * RENDER_MS) removeStage(stale) }
     catch { /* another run's, and gone already */ }
   }
   const stage = fs.mkdtempSync(path.join(staging, "job-"))
@@ -775,7 +853,7 @@ function verbRender(args) {
     const remaining = Math.max(1000, renderDeadline - Date.now())
     const run = spawnSync("qs", ["--no-color", "-p", SCENE], {
       encoding: "utf8", timeout: remaining, maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, QT_QPA_PLATFORM: "offscreen", QT_QPA_PLATFORMTHEME: "", QT_QUICK_BACKEND: "software",
+      env: { ...quietEnvironment(), QT_QPA_PLATFORM: "offscreen", QT_QPA_PLATFORMTHEME: "", QT_QUICK_BACKEND: "software",
              QML_DISABLE_DISK_CACHE: "1", XDG_RUNTIME_DIR: stage, OMARCHYFORM_RENDER_DIR: stage }
     })
     const drawn = path.join(stage, "out.png")
@@ -798,12 +876,15 @@ function verbRender(args) {
       }
     }
   } finally {
-    fs.rmSync(stage, { recursive: true, force: true })
+    try { removeStage(stage) } catch { /* the next run clears it */ }
   }
   if (failed) die(failed[0], failed[1])
+  // Which pictures of the library are in it: a board from somebody else can
+  // name one, and this is about to be a file to send on.
+  const picturesDrawn = Object.keys(pictures).filter(name => pictures[name] === "")
   const leftOut = Object.keys(pictures).filter(name => pictures[name] !== "").map(name => ({ name, why: pictures[name] }))
   answer({ ok: true, file: target, width: size.width, height: size.height, colors,
-           items: only.length ? only.length : rows.length, picturesLeftOut: leftOut })
+           items: only.length ? only.length : rows.length, picturesDrawn, picturesLeftOut: leftOut })
 }
 
 // The skill beside this program teaches a coding agent these verbs. Omarchy
@@ -842,8 +923,10 @@ function verbSkill(args) {
     if (folder !== shared && !fs.existsSync(folder)) continue
     if (now === null) { left.push({ path: place, why: "it is not a link, so it is not this program's to replace" }); continue }
     fs.mkdirSync(folder, { recursive: true })
-    if (now !== undefined) fs.unlinkSync(place)
-    fs.symlinkSync(SKILL, place)
+    // Made beside it and moved over it, so there is always one or the other.
+    const next = place + "." + require("crypto").randomUUID()
+    fs.symlinkSync(SKILL, next)
+    fs.renameSync(next, place)
     linked.push(place)
   }
   answer(action === "remove" ? { ok: true, removed } : { ok: true, skill: SKILL, linked, left })

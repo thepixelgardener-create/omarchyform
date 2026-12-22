@@ -240,9 +240,17 @@ cat > "$OMARCHYFORM_TEST_DIR/copied"
 step=$(ls "$OMARCHYFORM_TEST_DIR" | grep '^clip-[0-9]*$' | sort | tail -n 1)
 case "$(head -n 1 "$OMARCHYFORM_TEST_DIR/$step")" in
   endless) exec yes "an owner that never stops sending" ;;
-  fail) exit 1 ;;
+  fail | failcopy) exit 1 ;;
   *) tail -n +2 "$OMARCHYFORM_TEST_DIR/$step" ;;
 esac
+`, {mode: 0o755})
+      // Slow to take what it is given, which the next wl-paste then serves.
+      fs.writeFileSync(path.join(dir, 'stubs/wl-copy'), `#!/bin/bash
+step=$(ls "$OMARCHYFORM_TEST_DIR" | grep '^clip-[0-9]*$' | sort | tail -n 1)
+[[ $(head -n 1 "$OMARCHYFORM_TEST_DIR/$step") != failcopy ]] || exit 1
+sleep 0.2
+{ echo text; cat; } > "$OMARCHYFORM_TEST_DIR/taken"
+mv "$OMARCHYFORM_TEST_DIR/taken" "$OMARCHYFORM_TEST_DIR/$step"
 `, {mode: 0o755})
     }
     if (scenario === 'persistence') {

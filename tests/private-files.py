@@ -358,7 +358,7 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     staged_export.write_bytes(b'{}')
     assert run('export', [staged_export, external_boards / 'victim.json', linked_data]).returncode == 3
     assert not (external_boards / 'victim.json').exists()
-    staged_export.unlink()
+    assert not staged_export.exists(), 'a refused export leaves no copy behind'
 
     # publish refuses oversized staged files, clears stale versions when given versions_root,
     # and discardimages handles >32 files while unlinking only confined plain files.
@@ -1058,12 +1058,11 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     folder, restored = trash / 'folder', boards / 'restored'
     folder.mkdir()
     (folder / 'nested.json').write_bytes(b'only nested copy')
-    def short_copy(old, new, **kwargs):
-        new.write(b'partial')
+    def short_copy(copy):
         raise OSError(errno.ENOSPC, 'injected copy failure')
     def fail_put_back():
         raise OSError(errno.EIO, 'injected rollback failure')
-    with patch.object(shutil, 'copyfileobj', short_copy):
+    with patch.object(helper, 'sync_file', short_copy):
         kept = failed_move(folder, restored, fail_put_back)
     assert (kept / 'nested.json').read_bytes() == b'only nested copy'
     assert not folder.exists() and not restored.exists()
@@ -1075,21 +1074,20 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     tree.mkdir()
     for name in ('one.json', 'two.json'):
         (tree / name).write_bytes(b'current')
-    native_copy = shutil.copyfileobj
+    native_sync = helper.sync_file
     copied = []
-    def copy_then_edit(old, new, **kwargs):
-        result = native_copy(old, new, **kwargs)
+    def copy_then_edit(new):
+        native_sync(new)
         copied.append(Path(new.name).name)
         if len(copied) == 2:
             writers[copied[0]].write(b'-edited')
-        return result
     def cross_tree(old, new):
         if old == str(tree):
             raise OSError(errno.EXDEV, 'cross-device fixture')
         native_move(old, new)
     with (tree / 'one.json').open('ab', buffering=0) as one, (tree / 'two.json').open('ab', buffering=0) as two:
         writers = {'one.json': one, 'two.json': two}
-        with patch.object(helper, 'move_new', cross_tree), patch.object(shutil, 'copyfileobj', copy_then_edit):
+        with patch.object(helper, 'move_new', cross_tree), patch.object(helper, 'sync_file', copy_then_edit):
             code, _, _ = run_in_process('move', [boards, 'work', trash, 'work'])
     assert code == 7 and (tree / copied[0]).read_bytes() == b'current-edited'
     assert not (trash / 'work').exists() and not list(trash.glob('.omarchyform-move-*'))
@@ -1180,8 +1178,8 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
     assert not (trash / 'interrupted.json').exists()
 
     # Once the new board is visible, a second helper must not be able to
-    # save a version until the previous occupant's history has been cleared.
-    # Probe from a separate open description at the actual deletion point.
+    # save a version until the previous occupant's history is out of the way.
+    # Probe from a separate open description at the actual rename.
     shared = versions_root / 'v1' / 'history-lock.json'
     reused = boards / 'history-lock.json'
     checked = []
@@ -1195,12 +1193,12 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
         finally:
             os.close(fd)
 
-    native_rmtree = shutil.rmtree
-    def clear_history(path, *args, **kwargs):
+    native_aside = helper.set_history_aside
+    def clear_history(path, root):
         if Path(path) == shared:
             assert reused.read_bytes() == b'arrived'
             assert_excluded(fcntl.LOCK_SH)
-        native_rmtree(path, *args, **kwargs)
+        native_aside(path, root)
 
     for action in ('move', 'publish'):
         source = (boards if action == 'move' else trash) / 'arriving.json'
@@ -1209,9 +1207,11 @@ with tempfile.TemporaryDirectory(prefix='omarchyform-private-') as directory:
         (shared / '20200101-000000.json').write_bytes(b'stale')
         request = ([boards, source.name, boards, reused.name, versions_root / 'v1' / source.name,
                     shared, versions_root] if action == 'move' else [boards, 'history-lock', source, versions_root])
-        with patch.object(shutil, 'rmtree', clear_history):
+        with patch.object(helper, 'set_history_aside', clear_history):
             assert run_in_process(action, request)[0] == 0
         assert not shared.exists()
+        aside = sorted((versions_root / 'replaced').glob('*~history-lock.json'))[-1]
+        assert (aside / '20200101-000000.json').read_bytes() == b'stale', 'set aside, not deleted'
         def guarded_swap(src, dst):
             assert_excluded(fcntl.LOCK_EX)
             native_exchange(src, dst)

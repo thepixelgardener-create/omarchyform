@@ -43,6 +43,8 @@ Item {
   readonly property bool damaged: session.damaged
   readonly property string damageReason: session.damageReason
   readonly property string saveError: session.saveError
+  readonly property bool diskLost: session.diskLost
+  readonly property bool absent: session.absent
   // Someone else wrote this board while it was open and the screen has changes
   // of its own. Autosave is waiting, and nothing but a choice clears it.
   readonly property bool diskChanged: session.conflict
@@ -73,6 +75,9 @@ Item {
   function restoreVersion(name) { session.restoreVersion(name) }
   function useDisk() { session.useDisk() }
   function replaceDisk() { session.replaceDisk() }
+  function writeBack() { session.writeBack() }
+  function keepIfLost() { session.keepIfLost() }
+  function keepText(board, text) { doc.workspace.keepText(board, text) }
   function keptAsCopy(name, savedText, board) { session.keptAsCopy(name, savedText, board) }
 
   // A new board opened straight into a pane: the file is made once it is
@@ -120,6 +125,11 @@ Item {
   function resetSelection(endModes) {
     var panes = doc.viewers()
     for (var i = 0; i < panes.length; i++) panes[i].resetSelection(endModes)
+  }
+
+  function resumeEditing() {
+    const panes = doc.viewers()
+    for (let i = 0; i < panes.length; i++) panes[i].resumeEditing()
   }
 
   function resetView() {

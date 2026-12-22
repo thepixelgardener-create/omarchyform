@@ -71,7 +71,7 @@ Item {
   // meant a million comparisons, and a board that stopped for two thirds of a
   // second. Rebuilt once per change of the list, then read once per item.
   readonly property var markedLookup: {
-    var lookup = {}
+    var lookup = Store.numberMap()
     for (var mi = 0; mi < root.markedIds.length; mi++) lookup[root.markedIds[mi]] = true
     return lookup
   }
@@ -141,7 +141,7 @@ Item {
   }
 
   function newBoard() {
-    if (!root.stateReady || root.exchangeBusy || !root.library.ready()) return
+    if (!root.stateReady || root.exchangeBusy || root.library.busy) return
     root.stopEditing()
     root.workspace.exchange.newBoard()
   }
@@ -266,6 +266,7 @@ Item {
   // The paste keys of a field being typed in, read through the clipboard
   // helper's limit rather than by Qt: see BoardExchange.pasteInto.
   function pasteInto(field) { root.workspace.exchange.pasteInto(root, field) }
+  function copyFrom(text, cutting) { return root.workspace.exchange.copyFrom(root, text, cutting) }
   function importBoard() { root.workspace.exchange.choose("import") }
   function exportBoard() { root.workspace.exchange.choose("json") }
   // The copy that deliberately leaves the pictures behind. Asking for it is a
@@ -410,7 +411,9 @@ Item {
     root.paletteVisible = false
     root.menuVisible = false
     root.conflictVisible = true
-    root.conflictIndex = 0
+    // On the choice that keeps both: this opens on ctrl+s, and enter is what
+    // a hand does next without reading.
+    root.conflictIndex = 1
     root.focusKeys()
   }
 
@@ -463,7 +466,11 @@ Item {
   property var activeBoard: null
   // Whether the view was last set with no surface to measure the header on.
   property bool framePending: false
-  onActiveBoardChanged: if (root.activeBoard && root.framePending) Qt.callLater(root.resetView)
+  onActiveBoardChanged: {
+    if (root.activeBoard && root.framePending) Qt.callLater(root.resetView)
+    // A picture whose size was being asked when the surface went away.
+    if (root.activeBoard && root.imageQueue.length > 0) Qt.callLater(root.pumpImages)
+  }
   readonly property real viewW: root.activeBoard ? root.activeBoard.width : 1920
   readonly property real viewH: root.activeBoard ? root.activeBoard.height : 1080
 
@@ -483,6 +490,7 @@ Item {
   }
   function isMarked(id) { return root.markedLookup[id] === true }
   readonly property bool culling: true
+  readonly property DrawBudget drawing: DrawBudget {}
   // The accent as markup understands it. The hint lines name their keys in it,
   // the way btop colours the letter a menu entry answers to, and StyledText
   // wants a string where the rest of the board wants a colour.
@@ -539,7 +547,7 @@ Item {
     var m = additive ? root.markedIds.slice() : []
     // A sweep that adds to a large selection scanned the whole of it for
     // every item it touched; the set says the same thing in one read.
-    var seen = {}
+    var seen = Store.numberMap()
     for (var s0 = 0; s0 < m.length; s0++) seen[m[s0]] = true
     for (var i = 0; i < ids.length; i++)
       if (seen[ids[i]] !== true) { seen[ids[i]] = true; m.push(ids[i]) }
@@ -1143,7 +1151,7 @@ Item {
     var ordered = t.slice().sort(function (a, b) { return a - b })
     // All of it or none of it: half a duplicate is not what was asked for, and
     // a board past the cap could not be opened again (Store.boardLimit).
-    var copying = ({})
+    var copying = Store.numberMap()
     for (var c = 0; c < ordered.length; c++) copying[root.items.get(ordered[c]).iid] = true
     var joined = Store.linkRows(root.links)
     var joining = joined.filter(function (l) { return copying[l.from] && copying[l.to] })
@@ -1155,7 +1163,7 @@ Item {
     }
     root.pushUndo(joined)
     var fresh = []
-    var byOriginal = ({})
+    var byOriginal = Store.numberMap()
     var taken = Store.newIds(root.items, root.doc.nextId, ordered.length)
     root.doc.nextId = taken.next
     // Every copy's id first, so a copied line can glue to the copy of an
@@ -1192,7 +1200,7 @@ Item {
     root.pushUndo()
     // A line glued to something deleted stays where it is, unglued.
     Store.unglueFrom(root.items, indices)
-    var gone = ({})
+    var gone = Store.numberMap()
     for (var k = 0; k < indices.length; k++) {
       gone[root.items.get(indices[k]).iid] = true
       root.items.remove(indices[k])
@@ -1786,6 +1794,7 @@ Item {
     if (root.selectedLink) { root.beginLinkEdit(); return }
     var item = root.selected()
     if (!root.canEdit || !item || item.ipinned || item.kind === "image" || Store.isLine(item.kind)) return
+    if (Store.tooManyTabs(item.itext)) { root.flash(root.t("Too many tabs on one line to edit here")); return }
     root.pushUndo()
     root.editIndex = root.selectedIndex
   }
@@ -1803,6 +1812,8 @@ Item {
   // Escape unwinds one layer at a time rather than closing outright.
   function back() {
     if (root.pointerEdit) root.finishPointerEdit(true)
+    // Out of the note whose editor was about to come back.
+    else if (root.resumeId >= 0) root.resumeId = -1
     else if (root.helpVisible) root.helpVisible = false
     else if (root.menuVisible) root.menuVisible = false
     else if (root.finding) root.endFind()
@@ -1846,6 +1857,12 @@ Item {
     root.library.retryTrashIndex()
     if (root.diskChanged) { root.decideConflict(); return }
     if (root.doc) root.doc.flushSave()
+  }
+  // ctrl+s, and "Save now" in the list: the person asking, which also writes
+  // a board whose file has gone, or was never there.
+  function saveNow() {
+    if (root.doc && (root.doc.diskLost || root.doc.absent)) root.doc.writeBack()
+    else root.flushSave()
   }
   function save(allowEmpty) {
     if (!root.doc) return
@@ -1927,6 +1944,9 @@ Item {
   // again: what was selected on it means nothing now. Leaving it also ends
   // whatever was half done.
   function resetSelection(endModes) {
+    if (endModes) root.resumeId = -1
+    else if (root.editIndex >= 0) { root.resumeId = root.cursorId; root.resumeCaret = root.caretAt }
+    else if (root.editingLink) root.strayUntil = Date.now() + root.strayMs
     root.clearLink()
     if (root.paletteGroup === "connections" || root.paletteScope === "link") root.endPalette()
     root.markedIds = []
@@ -1939,10 +1959,41 @@ Item {
     root.editIndex = -1
   }
 
+  // A board read again because its file changed takes the editor down with
+  // the note it was open on, in the middle of a word, and every letter after
+  // that is a command: x links, d duplicates, Delete deletes. The editor comes
+  // back on the same note, and until it has, or until the typing pauses if the
+  // note is gone, those letters are dropped.
+  property int resumeId: -1
+  // Where the caret is in the note being typed in, and where an editor that
+  // comes back puts it: -1 is the end, as for one just opened.
+  property int caretAt: 0
+  property int resumeCaret: -1
+  property real strayUntil: 0
+  readonly property int strayMs: 700
+  function resumeEditing() {
+    if (root.resumeId < 0) return
+    var at = Store.indexOfId(root.items, root.resumeId)
+    root.resumeId = -1
+    if (root.active && at >= 0 && !root.library.showing) {
+      root.selectedIndex = at
+      root.editSelected()
+    }
+    root.resumeCaret = -1
+    if (root.editIndex < 0) root.strayUntil = Date.now() + root.strayMs
+  }
+  function strayKey() {
+    if (root.resumeId >= 0 && root.opening) return true
+    if (Date.now() >= root.strayUntil) return false
+    root.strayUntil = Date.now() + root.strayMs
+    return true
+  }
+
   // The surface is going away. What was half done on it ends; the board and
   // the camera stay where they were for when it comes back.
   function closeView() {
     root.finishPointerEdit(true)
+    root.resumeId = -1
     root.clearLink()
     if (root.paletteVisible) root.endPalette()
     root.markedIds = []

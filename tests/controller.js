@@ -180,7 +180,7 @@ const { controller } = require('./workspace-harness')
     const long = '{"version":5,"nextId":1,"items":[],"links":[' + '0,'.repeat(c.store.MAX_JSON_OPEN) + '0]}'
     c.session.loadBoard(long, false)
     assert.equal(c.session.damaged, true)
-    assert.equal(c.session.damageReason, 'has a list too long to read')
+    assert.equal(c.session.damageReason, 'is built in a way that is not safe to read')
     c.session.loadBoard('not a board', false)
     assert.equal(c.session.damageReason, '', 'text that is simply not a board says nothing more')
   }
@@ -336,6 +336,20 @@ const { controller } = require('./workspace-harness')
   }
   c.library.toggleTrash()
   assert.equal(c.libraryProcs.indexRead.running, true, 'refresh normally once the move is done')
+
+  // What is renamed is what was asked about, whatever the list shows by the
+  // time the name is typed.
+  c = rename()
+  c.library.entries = [{ path: 'arrived', dir: true }, { path: 'work', dir: true }, { path: 'work/a.json', dir: false }]
+  c.root.flushSave = () => {}
+  c.library.commitPrompt()
+  assert.equal(c.libraryProcs.moveProc.renamedFrom, 'work')
+  // A trash index that cannot be read stops nothing outside the trash.
+  c = rename()
+  c.library.trashIndexError = 'broken'
+  c.root.flushSave = () => {}
+  c.library.commitPrompt()
+  assert.equal(c.libraryProcs.moveProc.running, true)
 
   c = rename()
   c.session.conflict = true
@@ -1245,6 +1259,12 @@ console.log('ok — controller: the command palette and one dispatch for every c
     // Choice one: what is on disk wins, whole.
     const c = conflicted()
     c.root.conflictUseDisk()
+    assert.equal(c.session.conflict, true, 'not before what is on screen has been kept')
+    c.keep(1)
+    assert.equal(c.items.get(1).itext, 'mine', 'and not at all when it could not be')
+    assert.equal(c.session.conflict, true)
+    c.root.conflictUseDisk()
+    c.keep(0)
     assert.equal(c.session.conflict, false)
     assert.equal(c.items.count, 2, 'the board is what was on disk')
     assert.equal(c.items.get(1).itext, 'and more of theirs')
@@ -1381,6 +1401,7 @@ console.log('ok — controller: the command palette and one dispatch for every c
     assert.equal(c.session.conflict, true, 'a failed replacement leaves the choice standing')
     assert.equal(c.items.get(0).itext, 'local', 'and the local edits on screen')
     c.session.useDisk()
+    c.keep(0)
     assert.equal(c.items.get(0).itext, 'external', 'use disk works after failed replacement')
     assert.equal(c.session.damaged, false)
   }
@@ -1389,6 +1410,7 @@ console.log('ok — controller: the command palette and one dispatch for every c
     c.root.openBoard('b.json')
     c.refuse(c.session.diskText)
     c.session.useDisk()
+    c.keep(0)
     assert.equal(c.session.pendingBoard, null, 'a rejected switch is cancelled')
     assert.equal(c.session.canEdit, true, 'resolution restores editing')
     assert.equal(c.root.currentBoard, 'a.json')
@@ -1398,6 +1420,7 @@ console.log('ok — controller: the command palette and one dispatch for every c
     c.session.raiseConflict()
     c.session.diskText = disk('external updated again')
     c.session.useDisk()
+    c.keep(0)
     assert.equal(c.items.get(0).itext, 'external updated again', 'resolution reads the latest disk content')
   }
 }
@@ -2373,6 +2396,17 @@ console.log('ok — controller: the canvas colour is a remembered setting, not p
     assert.equal(blocked.w.storageReady, false, code + ': folders that are not private open nothing')
     assert.notEqual(blocked.w.startupError, '', code + ': and say what to repair')
   }
+  // Settings that could not be read are not replaced by the defaults.
+  {
+    const c = controller(), w = c.workspace, flashed = []
+    w.activePane.flash = text => flashed.push(text)
+    w.stateUnread = true
+    w.applyState('')
+    const before = c.states.length
+    w.writeState()
+    assert.equal(c.states.length, before)
+    assert.match(flashed.join(), /state\.json.*left as it is/)
+  }
   console.log('ok — controller: a foreign file warns, folders that cannot be private block')
 }
 {
@@ -2513,6 +2547,23 @@ console.log('ok — controller: the canvas colour is a remembered setting, not p
   c.session.clearConflict()
   c.session.swappedVersion(here, 'Today 10:00', 7, 'revision\n/backups/board.conflict-43')
   assert.match(c.root.statusText, /Restore interrupted.*conflict-43/, 'do not overwrite the recovery notice')
+  // A file that is not a board is what going back is most needed for. Nothing
+  // of it is on screen, so nothing there is a second version of it.
+  {
+    const d = controller(), back = board(['whole again'])
+    d.session.loadBoard('{broken', false)
+    d.session.swappedVersion(d.doc.currentBoard, 'Today 10:00', 9, '/backups/board.conflict-44')
+    assert.equal(d.doc.diskChanged, false, 'no choice to be stuck on')
+    assert.match(d.library.recoveryMessage, /conflict-44/)
+    assert.match(d.root.statusText, /conflict-44/)
+    d.session.checkedPath = ''
+    d.session.diskText = back
+    d.session.swappedVersion(d.doc.currentBoard, 'Today 10:00', 0)
+    assert.equal(d.doc.diskChanged, false)
+    assert.equal(d.items.get(0).itext, 'whole again')
+    assert.equal(d.root.canEdit, true)
+    assert.equal(d.session.checkedPath, d.session.wantedPath, 'and it is watched from then on')
+  }
   // Only a name the helper could have listed is ever sent back to it.
   h.versionSwap.command = null
   for (const name of ['../../boards/other.json', '20261301-000000.json', '', undefined]) c.root.restoreVersion(name)
@@ -2816,6 +2867,7 @@ console.log('ok — controller: the canvas colour is a remembered setting, not p
     assert.equal(c2.session.conflict, true)
     assert.equal(c2.session.pendingRestore, '', 'conflict cancels queued restore')
     c2.root.conflictUseDisk()
+    c2.keep(0)
     c2.items.setProperty(0, 'itext', 'unrelated edit')
     c2.root.save()
     c2.complete()
@@ -2905,4 +2957,124 @@ console.log('ok — controller: the canvas colour is a remembered setting, not p
     assert.equal(c.session.changedWhileOpening, true, 'peek finishing while opening is deferred, never dropped')
   }
   console.log('ok — controller: fail-closed peek, conflict-copy edit guard, reload editor reset, prototype-safe pictures')
+}
+
+{
+  // The file goes, or is emptied, under an open board. What is on screen is the
+  // only copy: nothing writes it back unasked, and nothing lets it go.
+  const S = loadStore()
+  const disk = text => JSON.stringify({ version: 5, nextId: 2, items: [{ id: 1, kind: 'note', x: 0, y: 0, w: 220, h: 160, text }], links: [] })
+  const open = () => {
+    const c = controller()
+    c.session.loadBoard(disk('mine'), false)
+    c.session.revision = 'rev-1'
+    c.session.lastSavedText = c.doc.fileText()
+    return c
+  }
+  for (const [gone, revision] of [['', ''], ['', 'rev-empty']]) {
+    const c = open()
+    c.session.diskText = gone
+    c.session.diskRevision = revision
+    c.session.externalWrite()
+    assert.equal(c.session.diskLost, true, 'the board is not called saved')
+    assert.equal(c.writes.length, 0, 'nor written back by itself')
+    assert.equal(c.items.get(0).itext, 'mine')
+    c.root.saveNow()
+    assert.equal(c.writes.length, 1, 'ctrl+s writes it')
+    c.complete()
+    assert.equal(c.session.diskLost, false)
+  }
+  {
+    const c = open()
+    c.session.diskText = ''
+    c.session.diskRevision = ''
+    c.session.externalWrite()
+    c.root.openBoard('b.json')
+    assert.equal(c.keepProc.running, true, 'leaving it files what was on screen')
+    assert.equal(c.workspace.keepQueue[0].board, 'a.json')
+    assert.equal(S.parseJson(c.workspace.keepQueue[0].text).items[0].text, 'mine')
+  }
+  {
+    // A board whose file is not there is not made by being looked at.
+    const c = controller()
+    c.session.loadBoard('', true)
+    assert.equal(c.session.boardLoaded, true)
+    c.root.flushSave()
+    c.root.openBoard('b.json')
+    assert.equal(c.writes.length, 0)
+    const made = controller()
+    made.session.createWhenLoaded = true
+    made.session.loadBoard('', true)
+    assert.equal(made.writes.length, 1, 'a new one is')
+    assert.equal(made.writes[0].freshCreate, true)
+    const edited = controller()
+    edited.session.loadBoard('', true)
+    edited.root.addItem('note', 0, 0)
+    edited.root.save()
+    assert.equal(edited.writes.length, 1, 'and so is one with something put on it')
+    assert.equal(edited.writes[0].freshCreate, false, 'which keeps the versions under its name')
+    // Asked for, it is made as it is: saving it, renaming it, and making a
+    // board of that name.
+    for (const ask of [d => d.root.saveNow(), d => d.root.openBoard(d.doc.currentBoard, true),
+      d => { d.library.promptEntry = { path: d.doc.currentBoard, dir: false }; d.library.aboutToRename() }]) {
+      const d = controller()
+      d.session.loadBoard('', true)
+      ask(d)
+      assert.equal(d.writes.length, 1, String(ask))
+    }
+    const beside = controller()
+    beside.session.loadBoard('', true)
+    beside.library.promptEntry = { path: 'other.json', dir: false }
+    beside.library.aboutToRename()
+    assert.equal(beside.writes.length, 0, 'renaming another board does not make this one')
+  }
+  console.log('ok — controller: a board gone from disk is said, kept and written only when asked')
+}
+
+{
+  // The board is read again while someone types in it. The typing goes on in
+  // the same note, and never turns into commands: letters are keys here, and
+  // one of them deletes.
+  const disk = (...texts) => JSON.stringify({ version: 5, nextId: 9, links: [], items: texts.map(([id, text]) =>
+    ({ id, kind: 'note', x: id * 300, y: 0, w: 220, h: 160, text })) })
+  const c = controller()
+  c.session.loadBoard(disk([1, 'one'], [2, 'two']), false)
+  c.root.selectedIndex = 1
+  c.root.editSelected()
+  c.session.loadBoard(disk([2, 'theirs'], [1, 'one']), false)
+  assert.equal(c.root.editIndex, 0, 'the note being typed in, wherever it is now')
+  // The caret goes back to where it was; Node.qml reads this as it opens.
+  let caret = null
+  const edit = c.root.editSelected
+  c.root.editSelected = () => { caret = c.root.resumeCaret; edit() }
+  c.root.caretAt = 2
+  c.session.loadBoard(disk([1, 'one'], [2, 'two']), false)
+  assert.equal(caret, 2)
+  assert.equal(c.root.resumeCaret, -1, 'only for the one that comes back')
+  // Not over the browser, and not for a board that was put away.
+  c.library.showing = true
+  c.session.loadBoard(disk([1, 'one'], [2, 'two']), false)
+  assert.equal(c.root.editIndex, -1, 'the browser keeps the keyboard')
+  c.library.showing = false
+  for (const leave of ['closeView', 'back']) {
+    c.root.selectedIndex = 1
+    c.root.editSelected()
+    c.root.resetSelection(false)
+    assert.equal(c.root.resumeId, 2)
+    c.root[leave]()
+    c.root.resumeEditing()
+    assert.equal(c.root.editIndex, -1, leave + ' while it is being read again ends the edit')
+  }
+  c.root.strayUntil = 0
+  c.root.selectedIndex = 1
+  c.root.editSelected()
+  c.session.loadBoard(disk([2, 'theirs'], [1, 'one']), false)
+  assert.equal(c.root.idAt(c.root.selectedIndex), 2)
+  assert.equal(c.root.strayKey(), false)
+  c.session.loadBoard(disk([1, 'one']), false)
+  assert.equal(c.root.editIndex, -1, 'the note is gone')
+  assert.equal(c.root.strayKey(), true, 'so what is still being typed is dropped')
+  c.root.strayUntil = 0
+  assert.equal(c.root.strayKey(), false, 'until it stops')
+  console.log('ok — controller: a reload does not turn typing into commands')
 }

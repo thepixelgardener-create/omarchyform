@@ -1,12 +1,12 @@
 {
   "name": "omarchyform",
-  "version": "0.7.2",
+  "version": "0.7.3",
   "private": true,
   "description": "Development and regression checks for the Omarchyform whiteboard",
   "scripts": {
-    "test": "node tests/run.js && node tests/controller.js && node tests/split.js && node tests/windowmode.js && node tests/exchange.js && node tests/editing.js && node tests/keyboard.js && node tests/contract.js && node tests/filesystem.js && node tests/desktop.js && node tests/cli.js && node tests/held-runner-test.js && node tests/hostile-runner-test.js && node tests/qt-warnings-test.js && node tests/i18n.js && node tests/render.js && node tests/export.js",
+    "test": "node tests/run.js && node tests/controller.js && node tests/split.js && node tests/windowmode.js && node tests/exchange.js && node tests/editing.js && node tests/keyboard.js && node tests/contract.js && node tests/filesystem.js && python3 tests/keeping.py && python3 tests/mounts.py && node tests/desktop.js && node tests/cli.js && node tests/held-runner-test.js && node tests/hostile-runner-test.js && node tests/qt-warnings-test.js && node tests/i18n.js && node tests/render.js && node tests/export.js",
     "mutate": "node tests/mutate.js",
-    "test:qml": "node tests/persistence.js",
+    "test:qml": "node tests/persistence.js && node tests/unload.js",
     "test:ui": "node tests/ui.js",
     "test:hold": "node tests/hold.js",
     "test:paste": "node tests/omarchy.js --live --paste",
@@ -25,7 +25,7 @@
     "lint": "node tests/lint.js",
     "lint:qml": "node tests/qmllint-ratchet.js",
     "check:local": "OMARCHYFORM_STRICT=1 ./tests/run && npm run test:hostile && npm run test:omarchy",
-    "test:security": "node tests/security.js && node tests/filesystem.js && node tests/desktop.js && node tests/cli.js",
+    "test:security": "node tests/security.js && node tests/filesystem.js && python3 tests/keeping.py && python3 tests/mounts.py && node tests/desktop.js && node tests/cli.js",
     "review:marketplace": "node tests/marketplace.js",
     "test:security:full": "npm run test:security && npm run test:qml && npm run test:ui && npm run test:clipboard && npm run test:drop"
   }

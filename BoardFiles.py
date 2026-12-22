@@ -21,6 +21,9 @@ from contextlib import contextmanager, suppress
 
 MAX_BOARD_BYTES = 33554432
 MAX_TRASH_SCAN = 10000
+# The most a move to another filesystem copies, with the library locked.
+MAX_COPY_BYTES = 2147483648
+MAX_COPY_ENTRIES = 20000
 os.umask(0o077)
 
 
@@ -476,13 +479,71 @@ def same_bytes(original, info, other):
         return False
 
 
+def set_history_aside(folder, root):
+    # Versions under the name of a board that is new were another board's. That
+    # one may only be missing: a branch without it, a folder not mounted yet, a
+    # sync halfway through. So they are renamed out of the way rather than
+    # deleted. If that fails they stay, and the new board lists them as well.
+    try:
+        under(folder, root)
+        if not os.path.isdir(folder) or os.path.islink(folder):
+            return
+        replaced = os.path.join(root, 'replaced')
+        ensure_directory(replaced)
+        under(os.path.join(replaced, '-'), root)
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime(VERSION_STAMP)
+        for seq in range(100):
+            aside = os.path.join(replaced, stamp + (f'-{seq}' if seq else '') + '~' + short_name(os.path.basename(folder)))
+            try:
+                move_new(folder, aside)
+            except FileExistsError:
+                continue
+            except OSError as error:
+                if error.errno not in UNSUPPORTED_RENAME or os.path.lexists(aside):
+                    raise
+                os.rename(folder, aside)
+            sync_move(folder, aside)
+            return
+    except (OSError, SystemExit):
+        pass
+
+
+def short_name(name):
+    # At most 200 bytes, cut between characters: something is added to it, and
+    # a file name holds 255.
+    return os.fsencode(name)[:200].decode('utf-8', 'ignore')
+
+
+def surplus_version(times):
+    # Which one goes when there are too many. A script saving every second
+    # would push out a month of history in a minute if it were always the
+    # oldest, so versions less than a minute apart are thinned first, closest
+    # together before others, and the earlier of two stays: the board as it was
+    # before a run. Further apart than that each may be the only copy of what
+    # someone did, as before going back twice, and the oldest goes.
+    gap, at = min((((times[i] - times[i - 1]).total_seconds(), i) for i in range(1, len(times) - 1)), default=(60, 0))
+    return at if gap < 60 else 0
+
+
+def prune_versions(folder):
+    kept = versions_in(folder)
+    times = [parse_version_time(name) for name in kept]
+    sizes = {name: os.lstat(os.path.join(folder, name)).st_size for name in kept}
+    total_bytes = sum(sizes.values())
+    while len(kept) > 1 and (len(kept) > MAX_VERSIONS or total_bytes > MAX_VERSION_BYTES):
+        at = surplus_version(times)
+        old_name = kept.pop(at)
+        times.pop(at)
+        os.unlink(os.path.join(folder, old_name))
+        total_bytes -= sizes[old_name]
+
+
 @contextmanager
 def staged_version(original, info, folder, root, always, fresh=False):
     # Prepare an earlier-version copy in a temporary file without mutating
     # existing versions until the caller commits. Yields a zero-arg publisher
     # (or None). Ordinary autosaves are best effort. Explicit replacement
     # and restore promise a version of any board small enough to keep.
-    import shutil
     if not folder:
         yield None
         return
@@ -503,15 +564,13 @@ def staged_version(original, info, folder, root, always, fresh=False):
                 # missing under it, is the same board: its versions stay, and the
                 # caps prune them as usual.
                 if fresh:
-                    def clean_stale():
+                    def clear_name():
                         nonlocal published
                         published = True
-                        try:
-                            if os.path.isdir(folder) and not os.path.islink(folder):
-                                shutil.rmtree(folder)
-                        except (OSError, SystemExit):
-                            pass
-                    plan = clean_stale
+                        set_history_aside(folder, root)
+                    plan = clear_name
+            elif info.st_size == 0:
+                skip = True
             elif info.st_size <= MAX_BOARD_BYTES:
                 names = versions_in(folder)
                 utc = datetime.timezone.utc
@@ -556,11 +615,16 @@ def staged_version(original, info, folder, root, always, fresh=False):
                                 pass
                             created_folder = False
                     else:
-                        destination = os.path.join(folder, now.strftime(VERSION_STAMP) + '.json')
                         def publish():
-                            nonlocal published
+                            nonlocal published, now
                             try:
-                                move_staged(staged, destination)
+                                while True:
+                                    try:
+                                        move_staged(staged, os.path.join(folder, now.strftime(VERSION_STAMP) + '.json'))
+                                        break
+                                    except FileExistsError:
+                                        # Text off a screen was filed meanwhile.
+                                        now += datetime.timedelta(seconds=1)
                                 sync_directory(folder)
                                 published = True
                             except OSError:
@@ -590,15 +654,7 @@ def staged_version(original, info, folder, root, always, fresh=False):
         # prune older versions until the whole operation has succeeded.
         if published and staged is not None:
             with suppress(OSError, ValueError, OverflowError):
-                kept = versions_in(folder)
-                sizes = {name: os.lstat(os.path.join(folder, name)).st_size for name in kept}
-                total_bytes = sum(sizes.values())
-                drop = 0
-                while len(kept) - drop > 1 and (len(kept) - drop > MAX_VERSIONS or total_bytes > MAX_VERSION_BYTES):
-                    old_name = kept[drop]
-                    os.unlink(os.path.join(folder, old_name))
-                    total_bytes -= sizes[old_name]
-                    drop += 1
+                prune_versions(folder)
     finally:
         if staged is not None:
             try:
@@ -627,8 +683,10 @@ def staged_backup(original, info, backup):
     # version, nor one that grows past that while it is read: the save goes
     # ahead and the backup stays the one before. That is the board refused
     # to open as too large, which the user chose to write over.
+    # Nor is an empty one, which is what a crash or a full disk leaves of a
+    # board: it would push out the last good copy there is.
     parents(backup)
-    if original is None or info.st_size > MAX_BOARD_BYTES:
+    if original is None or info.st_size > MAX_BOARD_BYTES or info.st_size == 0:
         yield None
         return
     with temporary_file(os.path.dirname(backup) or '.') as (saved, aside, _):
@@ -764,6 +822,7 @@ def replace_board(staged, board, backup, lock, expected, versions, versions_root
             pass
     staged_info = os.lstat(staged)
     committed_revision = revision_of(staged_info)
+    kept = ''
     with locked(lock):
         original, info = open_plain(board, missing_ok=True)
         try:
@@ -850,30 +909,115 @@ def replace_board(staged, board, backup, lock, expected, versions, versions_root
                     # leave the evicted inode detached for recovery as well.
                     if aside is not None:
                         sync_published(backup, staged)
-                    set_keep(False)
+                        set_keep(False)
+                    elif info.st_size == 0:
+                        set_keep(False)
+                    else:
+                        # Larger than a board may be, so there is no copy of it
+                        # anywhere. The file itself goes to the backups, and
+                        # the answer says where on a second line.
+                        kept = '\n' + preserve_evicted(staged, evicted, backup, set_keep)
                 if publish_version is not None:
                     publish_version()
-                sys.stdout.write(committed_revision)
+                sys.stdout.write(committed_revision + kept)
         finally:
             if original is not None:
                 original.close()
 
 
+def mount_points():
+    # What is mounted, as this process sees it. The kernel's table is read
+    # rather than each folder asked: a folder bound from the same filesystem
+    # has the st_dev of the one around it, so os.path.ismount cannot see it,
+    # and a stat of a network share that is gone waits for it.
+    def path(field):
+        return re.sub(rb'\\([0-7]{3})', lambda code: bytes([int(code[1], 8)]), field)
+
+    with open('/proc/self/mountinfo', 'rb') as table:
+        return {path(line.split(b' ')[4]) for line in table}
+
+
+def resolved(path):
+    # Where a path is once the folders above it are resolved. The entry itself
+    # is not looked at: it may be the mount being asked about.
+    return os.path.join(os.path.realpath(os.path.dirname(path) or '.'), os.path.basename(path))
+
+
+def refuse_mounts(path):
+    # Exit 13: something else is mounted at or below this. Nothing has been
+    # touched, and the names alone say so.
+    top = os.fsencode(resolved(path))
+    if any(point == top or point.startswith(top + b'/') for point in mount_points()):
+        refuse(13)
+
+
+def mount_id(fd):
+    with open(f'/proc/self/fdinfo/{fd}', 'rb') as info:
+        for line in info:
+            if line.startswith(b'mnt_id:'):
+                return int(line[7:])
+    raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
+
+
+def raise_error(error):
+    raise error
+
+
+def refuse_volumes(path):
+    # A btrfs subvolume or snapshot is not in the mount table and is another
+    # filesystem all the same: its files are not this folder's to delete.
+    refuse_mounts(path)
+    info = os.lstat(path)
+    if stat.S_ISDIR(info.st_mode):
+        for base, dirs, _ in os.walk(path, onerror=raise_error):
+            for name in dirs:
+                if os.lstat(os.path.join(base, name)).st_dev != info.st_dev:
+                    refuse(13)
+
+
+def remove_tree(path):
+    # The only recursive delete here. shutil.rmtree goes through a mount and
+    # empties the volume behind it before it fails to remove the mount point.
+    # This one looks for a mount or another filesystem first, while nothing is
+    # gone yet, and then deletes by descriptor, each folder checked to be on
+    # the mount it began on: one mounted since the look is not entered either.
+    refuse_volumes(path)
+    top = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        mount = mount_id(top)
+    finally:
+        os.close(top)
+    for _, dirs, files, folder in os.fwalk(path, topdown=False, onerror=raise_error):
+        if mount_id(folder) != mount:
+            refuse(13)
+        for name in files:
+            os.unlink(name, dir_fd=folder)
+        for name in dirs:
+            if stat.S_ISLNK(os.lstat(name, dir_fd=folder).st_mode):
+                os.unlink(name, dir_fd=folder)
+            else:
+                os.rmdir(name, dir_fd=folder)
+    os.rmdir(path)
+
+
 def check_purge(path):
-    # Recovery entries can be inside an older trashed folder, or on a
-    # separately mounted subtree. Refuse the whole purge before deleting
-    # anything, including when a hand-edited index names a park directly.
+    # Recovery entries can be inside an older trashed folder. Refuse the
+    # whole purge before deleting anything, including when a hand-edited
+    # index names a park directly. Mounts first: walking into one that is
+    # gone would wait with the library locked.
+    refuse_mounts(path)
+    if not os.path.lexists(path):
+        return  # Gone already. Its versions still are to go.
+    refuse_volumes(path)
+
     def check(entry):
         if re.fullmatch(r'\.omarchyform-(?:park-)?[a-z0-9_]{8}', os.path.basename(entry)):
             sys.stdout.write(entry)
             refuse(9)
 
-    def unreadable(error):
-        raise error
-
     check(path)
     if os.path.isdir(path):
-        for base, dirs, files in os.walk(path, onerror=unreadable):
+        for base, dirs, files in os.walk(path, onerror=raise_error):
             for name in dirs + files:
                 check(os.path.join(base, name))
 
@@ -901,6 +1045,29 @@ def move_stamp(parked):
     return stamp.digest()
 
 
+def refuse_unfit(path, folder):
+    # Exit 5: more than there is room for on the other disk, or than a move
+    # may hold the library up for. Counted by length, which is what a copy
+    # writes: a file with holes in it takes no room until it is copied.
+    # Asked before anything moves.
+    total = count = 0
+    info = os.lstat(path)
+    if stat.S_ISDIR(info.st_mode):
+        for base, dirs, files in os.walk(path, onerror=raise_error):
+            count += len(dirs) + len(files)
+            if count > MAX_COPY_ENTRIES:
+                refuse(5)
+            for name in dirs + files:
+                info = os.lstat(os.path.join(base, name))
+                total += 4096 + (info.st_size if stat.S_ISREG(info.st_mode) else 0)
+    else:
+        total = info.st_size
+    room = os.statvfs(folder)
+    # A filesystem that says it has no blocks at all is one that does not say.
+    if total > MAX_COPY_BYTES or (room.f_blocks and total > room.f_bavail * room.f_frsize):
+        refuse(5)
+
+
 def publish_parked(parked, new, cross_device):
     """Return whether the destination is a copy with its own inode."""
     import shutil
@@ -922,10 +1089,17 @@ def publish_parked(parked, new, cross_device):
     # remove its empty stage must not cause rollback or skip the trash index.
     def copy_file(source, destination):
         # Keep the writing descriptor until fsync and copy no links. The
-        # metadata pass below catches an edit during the copy.
-        original, _ = open_plain(source)
+        # metadata pass below catches an edit during the copy, and a file that
+        # keeps growing is not followed past the size it was counted at.
+        original, info = open_plain(source)
         with original, open(destination, 'xb') as copy:
-            shutil.copyfileobj(original, copy)
+            remaining = info.st_size
+            while remaining:
+                block = original.read(min(65536, remaining))
+                if not block:
+                    refuse(7)
+                copy.write(block)
+                remaining -= len(block)
             copy.flush()
             shutil.copystat(source, destination, follow_symlinks=False)
             sync_file(copy)
@@ -937,9 +1111,7 @@ def publish_parked(parked, new, cross_device):
         copied = os.path.join(stage, 'entry')
         if stat.S_ISDIR(os.lstat(parked).st_mode):
             shutil.copytree(parked, copied, symlinks=True, copy_function=copy_file)
-            def unreadable(error):
-                raise error
-            for folder, _, _ in os.walk(copied, topdown=False, onerror=unreadable):
+            for folder, _, _ in os.walk(copied, topdown=False, onerror=raise_error):
                 sync_directory(folder)
         else:
             copy_file(parked, copied)
@@ -954,6 +1126,10 @@ def move_parked(old, new, source_root, cross_device):
 
     # The source may be the only copy. Never put it under automatic recursive
     # cleanup, even for an interrupt immediately after the first rename.
+    # A copy would take in whatever volume is mounted below it.
+    refuse_mounts(old)
+    if cross_device:
+        refuse_unfit(old, os.path.dirname(new) or '.')
     # Keep recovery paths stable if the containing folder is later renamed
     # or trashed. A separately mounted subfolder needs its own local park.
     parent = os.path.dirname(old) or '.'
@@ -1008,7 +1184,6 @@ def follow_versions(old, new, root):
     # A board's versions go where it goes. Whatever is already at the new
     # place was left by a board that is no longer there: the move itself
     # refuses to land on one that is. Never worth failing a move over.
-    import shutil
     try:
         if not old or not new:
             return
@@ -1021,8 +1196,7 @@ def follow_versions(old, new, root):
             return
         if os.path.islink(new) or os.path.isfile(new):
             os.unlink(new)
-        elif os.path.isdir(new):
-            shutil.rmtree(new)
+        set_history_aside(new, root)
         if has_history:
             parents(new)
             os.rename(old, new)
@@ -1042,13 +1216,27 @@ def make_private(folders):
     failed = False
     foreign = False
     uid = os.getuid()
-    home = os.path.realpath(os.environ.get('HOME', '/'))
+    # Never the home folder, nor one it is in, by whatever name: a link, or a
+    # mount of the same folder somewhere else, has the same inode.
+    above = os.path.realpath(os.environ.get('HOME', '/'))
+    homes = set()
+    while True:
+        with suppress(OSError):
+            info = os.stat(above)
+            homes.add((info.st_dev, info.st_ino))
+        if above == os.path.dirname(above):
+            break
+        above = os.path.dirname(above)
+    mounts = mount_points()
     for folder in folders:
         try:
-            if not os.path.isabs(folder) or any(ord(c) < 32 or ord(c) == 127 for c in folder) or os.path.realpath(folder) == home:
+            if not os.path.isabs(folder) or any(ord(c) < 32 or ord(c) == 127 for c in folder):
                 refuse()
             ensure_directory(folder)
+            folder = os.path.realpath(folder)
             info = os.stat(folder)
+            if (info.st_dev, info.st_ino) in homes:
+                refuse()
             if info.st_uid != uid or not stat.S_ISDIR(info.st_mode):
                 raise PermissionError()
             os.chmod(folder, 0o700)
@@ -1060,6 +1248,13 @@ def make_private(folders):
         for base, dirs, files in os.walk(folder, followlinks=False, onerror=unreadable.append):
             for name in dirs + files:
                 path = os.path.join(base, name)
+                # What is mounted inside is somebody's other volume or folder,
+                # and is not looked at: one bound from this same filesystem
+                # has this st_dev, and a share that is gone would not answer.
+                if os.fsencode(path) in mounts:
+                    if name in dirs:
+                        dirs.remove(name)
+                    continue
                 try:
                     info = os.lstat(path)
                 except OSError:
@@ -1086,6 +1281,334 @@ def make_private(folders):
         refuse(4)
 
 
+# What a picture costs to decode is neither its bytes nor its pixels alone.
+# Qt decodes every asynchronous picture in the shell on one thread, so one that
+# takes a minute holds up every icon and wallpaper on the desktop with it, and
+# each of these takes that from a file well under every other limit:
+#
+# - A progressive JPEG is drawn over once per scan, and a scan that changes
+#   nothing on 40 megapixels is 64 bytes.
+# - A 12-bit GIF code can stand for 4,096 pixels, and Qt goes on expanding them
+#   when the frame is full.
+# - PNG image data past the last row is inflated all the same, a thousandfold.
+MAX_PICTURE_BYTES = 33554432
+MAX_JPEG_SCANS = 64
+MAX_JPEG_SEGMENTS = 10000
+MAX_GIF_PIXELS = 80000000
+MAX_GIF_CLEARS = 1000000
+
+
+def jpeg_facts(data):
+    # The size and the scans, read as libjpeg reads markers: past anything
+    # between segments, and past the 0xFF bytes inside image data, which are
+    # followed by a zero or are restart markers. A search rather than a walk
+    # over every byte. Up to the frame header nothing may be out of place.
+    marker = re.compile(rb'\xff([^\x00\x01\xd0-\xd7\xff])')
+    if data[:2] != b'\xff\xd8':
+        return 'unreadable'
+    at, size, scans = 2, None, 0
+    for _ in range(MAX_JPEG_SEGMENTS):
+        found = marker.search(data, at)
+        if found is None or (size is None and data[at:found.start()].strip(b'\xff')):
+            break
+        code = found[1][0]
+        if code == 0xD9 or (size is None and code in (0xD8, 0xDA)):
+            break
+        length = int.from_bytes(data[found.end():found.end() + 2], 'big')
+        if length < 2 or found.end() + length > len(data):
+            break
+        if 0xC0 <= code <= 0xCF and code not in (0xC4, 0xC8, 0xCC):
+            if size is not None or length < 8:
+                return 'unreadable'
+            size = (int.from_bytes(data[found.end() + 5:found.end() + 7], 'big'),
+                    int.from_bytes(data[found.end() + 3:found.end() + 5], 'big'))
+        elif code == 0xDA:
+            scans += 1
+            if scans > MAX_JPEG_SCANS:
+                return 'costly'
+        at = found.end() + length
+    else:
+        return 'costly'
+    return 'clean %d %d' % size if size else 'unreadable'
+
+
+def png_facts(data):
+    # Text and colour profiles Qt would inflate and keep are refused by name,
+    # in the chunks themselves: the same letters inside image data are not a
+    # chunk. Image data is inflated here, a little at a time, only to count it.
+    import zlib
+    at, ended, spent = 8, False, 0
+    allowed = 0
+    inflate = zlib.decompressobj()
+    while at + 8 <= len(data):
+        size, name = int.from_bytes(data[at:at + 4], 'big'), data[at + 4:at + 8]
+        body = at + 8
+        if name == b'IEND':
+            ended = True
+            break
+        if name == b'zTXt':
+            return 'compressed'
+        if name == b'iCCP':
+            return 'profile'
+        if name == b'iTXt':
+            # A keyword of 1 to 79 bytes and a NUL, then the flag that says
+            # whether the text is compressed.
+            keyword = data.find(b'\0', body, body + min(size, 80)) - body
+            if keyword < 1 or keyword + 1 >= size or data[body + keyword + 1:body + keyword + 2] != b'\0':
+                return 'compressed'
+        if name == b'IHDR' and size >= 13 and not allowed:
+            width, height = int.from_bytes(data[body:body + 4], 'big'), int.from_bytes(data[body + 4:body + 8], 'big')
+            bits = data[body + 8] * {2: 3, 4: 2, 6: 4}.get(data[body + 9], 1)
+            # Twice the rows covers the extra filter bytes of an interlaced one.
+            allowed = 2 * ((width * bits + 7) // 8 + 1) * height + 65536
+        if name == b'IDAT' and inflate is not None:
+            rest = data[body:body + size]
+            try:
+                while rest and not inflate.eof:
+                    spent += len(inflate.decompress(rest, 1048576))
+                    if spent > allowed:
+                        return 'costly'
+                    rest = inflate.unconsumed_tail
+            except zlib.error:
+                # Broken from here on, for Qt too.
+                inflate = None
+        at = body + size + 4
+    # Cut short: what the rest would have been is not taken on trust.
+    if not ended and any(name in data for name in (b'zTXt', b'iTXt', b'iCCP')):
+        return 'compressed'
+    return 'clean'
+
+
+def gif_facts(data):
+    # The first picture, the one a board draws: how many pixels its codes
+    # stand for. Only the length of each is followed, as Qt's decoder has it.
+    def blocks(at):
+        parts = []
+        while at < len(data) and data[at]:
+            parts.append(data[at + 1:at + 1 + data[at]])
+            at += 1 + data[at]
+        return b''.join(parts), at + 1
+
+    def table(flags):
+        return 3 << ((flags & 7) + 1) if flags & 128 else 0
+
+    if len(data) < 13:
+        return 'clean'
+    at = 13 + table(data[10])
+    while at < len(data) and data[at] == 0x21:
+        _, at = blocks(at + 2)
+    if at + 11 > len(data) or data[at] != 0x2C:
+        return 'clean'
+    at += 10 + table(data[at + 9])
+    if at >= len(data) or data[at] > 12:
+        return 'clean'
+    least = data[at]
+    codes, _ = blocks(at + 1)
+    clear = 1 << least
+    lengths = [1] * clear + [0, 0]
+    width, last, spent, clears = least + 1, 0, 0, 0
+    held = bits = 0
+    for start in range(0, len(codes), 1024):
+        part = codes[start:start + 1024]
+        held |= int.from_bytes(part, 'little') << bits
+        bits += 8 * len(part)
+        while bits >= width:
+            code = held & ((1 << width) - 1)
+            held >>= width
+            bits -= width
+            if code == clear:
+                del lengths[clear + 2:]
+                width, last = least + 1, 0
+                # It stands for no pixels. A writer that does not compress
+                # sends one every hundred or so, and none sends them in a row.
+                clears += 1
+                if clears > MAX_GIF_CLEARS:
+                    return 'costly'
+                continue
+            if code == clear + 1:
+                return 'clean'
+            if not last:
+                last = 1
+                spent += 1
+                continue
+            length = lengths[code] if code < len(lengths) else last + 1
+            spent += length
+            if spent > MAX_GIF_PIXELS:
+                return 'costly'
+            if len(lengths) < 4096:
+                lengths.append(last + 1)
+                if len(lengths) >= 1 << width and width < 12:
+                    width += 1
+            last = length
+    return 'clean'
+
+
+def picture_facts(path, kind):
+    # A link is followed: a picture is imported from wherever a person chose.
+    # Everything else is asked of the one descriptor.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            refuse(4)
+        data = stream.read(MAX_PICTURE_BYTES + 1)
+    if len(data) > MAX_PICTURE_BYTES:
+        refuse(5)
+    return {'jpg': jpeg_facts, 'png': png_facts, 'gif': gif_facts}[kind](data)
+
+
+def store_version(text, folder, root):
+    # Text that was only ever on screen, kept as the newest of a board's
+    # earlier versions, where the board can list it and go back to it.
+    under(folder, root)
+    ensure_directory(folder)
+    under(os.path.join(folder, '-'), root)
+    names = versions_in(folder)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if names:
+        newest, _ = open_plain(os.path.join(folder, names[-1]))
+        with newest:
+            if newest.read(len(text) + 1) == text:
+                return
+        now = max(now, parse_version_time(names[-1]) + datetime.timedelta(seconds=1))
+    with temporary_file(folder) as (copy, staged, _):
+        copy.write(text)
+        sync_file(copy)
+        copy.close()
+        while True:
+            try:
+                move_staged(staged, os.path.join(folder, now.strftime(VERSION_STAMP) + '.json'))
+                break
+            except FileExistsError:
+                now += datetime.timedelta(seconds=1)
+    sync_directory(folder)
+    with suppress(OSError):
+        prune_versions(folder)
+
+
+def adopt_board(data, boards, backups):
+    # The one board there was before there were folders. A copy goes into the
+    # boards, whole and synced before it has the name, and the old file to the
+    # backups: left where it was, it would come back each time the board made
+    # from it was renamed or thrown away.
+    old, info = open_plain(os.path.join(data, 'board.json'), missing_ok=True)
+    if old is None:
+        return
+    with old:
+        if info.st_size > MAX_BOARD_BYTES:
+            refuse(5)
+        board = confined(boards, 'board.json')
+        if not os.path.lexists(board):
+            with temporary_file(boards) as (copy, staged, _):
+                bounded(old, copy)
+                sync_file(copy)
+                copy.close()
+                with suppress(FileExistsError):
+                    move_staged(staged, board)
+                    sync_published(board)
+    for seq in range(100):
+        with suppress(FileExistsError):
+            first, name = os.path.join(data, 'board.json'), 'board.json.first' + (f'-{seq}' if seq else '')
+            kept = os.path.join(backups, name)
+            try:
+                move_staged(first, kept)
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+                # The backups are on another disk: out of the way where it is.
+                kept = os.path.join(data, name)
+                move_staged(first, kept)
+            sync_move(first, kept)
+            break
+
+
+UNSAVED_NAME = re.compile(r'^unsaved-\d{1,16}-\d{1,2}\.txt$')
+
+
+def adopt_unsaved(boards, backups, versions):
+    # What was on screen and not in its file when the shell took the board
+    # down: the board's name on the first line, then the board. Each becomes
+    # an earlier version of that board, unless it had reached the file after
+    # all, and is named on stdout.
+    for name in sorted(os.listdir(backups)):
+        if not UNSAVED_NAME.match(name):
+            continue
+        path = os.path.join(backups, name)
+        try:
+            kept, info = open_plain(path)
+            with kept:
+                board = kept.readline(65536)
+                text = kept.read(MAX_BOARD_BYTES + 1)
+            if len(text) > MAX_BOARD_BYTES or not board.endswith(b'\n'):
+                continue
+            board = board[:-1].decode('utf-8')
+            saved = confined(boards, board)
+            there, _ = open_plain(saved, missing_ok=True)
+            same = False
+            if there is not None:
+                with there:
+                    same = there.read(MAX_BOARD_BYTES + 1) == text
+            if not same:
+                store_version(text, os.path.join(versions, 'v1', board), versions)
+                sys.stdout.write(board + '\n')
+            os.unlink(path)
+        except (OSError, ValueError, SystemExit):
+            # Still there, for a person to find and for the next start to try.
+            continue
+
+
+# What a copy in or out leaves behind when the shell goes down in the middle of
+# it: a whole board, pictures and all, under a name nothing looks at again.
+STRAYS = ((re.compile(r'\.(?:shared|export|import|copy)-[0-9]+[-a-z0-9.]*'), ''),
+          (re.compile(r'\.omarchyform-(?:paste|drop|bundle|item|shared)-[A-Za-z0-9]{6}'), 'images'))
+
+
+def sweep_strays(data):
+    # Only those names, only plain files, and only once they are a day old:
+    # another shell may be in the middle of one.
+    for pattern, folder in STRAYS:
+        with suppress(OSError):
+            with os.scandir(os.path.join(data, folder)) as entries:
+                for entry in entries:
+                    if pattern.fullmatch(entry.name) and entry.is_file(follow_symlinks=False) \
+                            and entry.stat(follow_symlinks=False).st_mtime < datetime.datetime.now().timestamp() - 86400:
+                        with suppress(OSError):
+                            os.unlink(entry.path)
+
+
+def export_copy(staged, destination, roots):
+    import shutil
+    if not roots or os.path.islink(destination):
+        refuse()
+    if os.path.lexists(destination) and not os.path.isfile(destination):
+        refuse()
+    where = os.path.realpath(destination)
+    protected = []
+    for root in roots:
+        protected.append(os.path.realpath(root))
+        for sub in ('boards', 'backups', 'trash', 'images', 'locks', 'versions'):
+            child = os.path.join(root, sub)
+            if os.path.lexists(child):
+                protected.append(os.path.realpath(child))
+    for private in protected:
+        if where == private or where.startswith(private + '/'):
+            refuse()
+    original, info = open_plain(staged)
+    with original:
+        # A disk that fills while a picture is written leaves the start of one,
+        # and Qt says it saved it. That does not replace a whole one.
+        if original.read(8) == b'\x89PNG\r\n\x1a\n':
+            original.seek(max(8, info.st_size - 12))
+            if original.read() != b'\0\0\0\0IEND\xaeB`\x82':
+                refuse(4)
+        original.seek(0)
+        with temporary_file(os.path.dirname(destination) or '.', '.omarchyform-export-') as (copy, tmp, _):
+            shutil.copyfileobj(original, copy)
+            sync_file(copy)
+            copy.close()
+            os.replace(tmp, destination)
+            sync_published(destination)
+
+
 def run(op, args, source):
     if op == 'private':
         make_private(args)
@@ -1099,7 +1622,8 @@ def run(op, args, source):
         count = 0
         with os.scandir(args[0]) as entries:
             for entry in entries:
-                if not re.fullmatch(r'[0-9]{8}-[0-9]{6}(?:-|~[0-9]*~)[^/\\\x00-\x1f\x7f]+', entry.name):
+                # One that is not UTF-8 cannot be asked for by name either.
+                if not re.fullmatch(r'[0-9]{8}-[0-9]{6}(?:-|~[0-9]*~)[^/\x00-\x1f\x7f\ud800-\udfff]+', entry.name):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     kind = 'd'
@@ -1111,6 +1635,8 @@ def run(op, args, source):
                 if count > MAX_TRASH_SCAN:
                     refuse(5)
                 sys.stdout.write(kind + '\t' + entry.name + '\n')
+    elif op == 'picture':
+        sys.stdout.write(picture_facts(*args))
     elif op == 'filesize':
         try:
             info = os.lstat(args[0])
@@ -1120,9 +1646,14 @@ def run(op, args, source):
         if not stat.S_ISREG(info.st_mode):
             refuse()
         sys.stdout.write(str(info.st_size))
-    elif op == 'peek':
-        board, root = args
-        under(board, root)
+    elif op in ('peek', 'state'):
+        if op == 'state':
+            # The person's own settings, which may be a link into a folder of
+            # them that is kept elsewhere. Read as bounded as a board is.
+            board = os.path.realpath(args[0])
+        else:
+            board, root = args
+            under(board, root)
         original, info = open_plain(board, missing_ok=True)
         if original is None:
             return
@@ -1192,6 +1723,25 @@ def run(op, args, source):
                 stream.close()
                 replace_board(staged, board, backup, lock, expected, versions, versions_root,
                               version_mode == 'always', version_mode == 'fresh', set_keep)
+    elif op == 'keep':
+        # What is on screen, before the version on disk takes its place.
+        folder, root = args
+        body = source.read(MAX_BOARD_BYTES + 2)
+        if len(body) > MAX_BOARD_BYTES + 1:
+            refuse(5)
+        if len(body) < 2 or not body.endswith(b'\0') or body.count(b'\0') != 1:
+            refuse(2)
+        with history_lock(root):
+            store_version(memoryview(body)[:-1], folder, root)
+    elif op == 'adopt':
+        # At startup, before a board is opened: what an older version or the
+        # last session left outside the boards. Neither may stop the start.
+        data, boards, backups, versions = args
+        with history_lock(versions):
+            with suppress(OSError, SystemExit):
+                adopt_board(data, boards, backups)
+            adopt_unsaved(boards, backups, versions)
+        sweep_strays(data)
     elif op == 'versions':
         # A board's earlier versions, newest first: each one's name and size.
         folder, root = args
@@ -1262,29 +1812,30 @@ def run(op, args, source):
                 sync_failed(recovery or new)
             sys.stdout.write(recovery)
     elif op == 'purge':
-        import shutil
         root, name = args[:2]
         versions, versions_root = (args[2:] + [''] * 2)[:2]
-        if '/' in name:
+        # The record of where everything in the trash came from is not in it.
+        if '/' in name or name == 'index.json':
             refuse()
         with history_lock(versions_root, exclusive=True):
             path = confined(root, name)
             check_purge(path)
+            # What is destroyed for good takes its earlier versions with it,
+            # and first: if they cannot be, the entry is still there to purge
+            # again, and nothing says it is gone while its text is not.
+            if versions and os.path.isdir(versions) and not os.path.islink(versions):
+                try:
+                    under(versions, versions_root)
+                except SystemExit:
+                    versions = ''  # Somewhere else is not this board's history.
+                if versions:
+                    remove_tree(versions)
             if os.path.isdir(path):
-                shutil.rmtree(path)
+                remove_tree(path)
             elif os.path.lexists(path):
                 os.unlink(path)
             sync_published(path, root)
-            # What is destroyed for good takes its earlier versions with it.
-            try:
-                if versions:
-                    under(versions, versions_root)
-                    if os.path.isdir(versions) and not os.path.islink(versions):
-                        shutil.rmtree(versions)
-            except (OSError, SystemExit):
-                pass
     elif op == 'publish':
-        import shutil
         root, name, staged = args[:3]
         versions_root = args[3] if len(args) > 3 else ''
         if '/' in name:
@@ -1326,47 +1877,20 @@ def run(op, args, source):
                 sync_published(target)
             finally:
                 if versions_root:
-                    try:
-                        stale_versions = os.path.join(versions_root, 'v1', candidate)
-                        under(stale_versions, versions_root)
-                        if os.path.isdir(stale_versions) and not os.path.islink(stale_versions):
-                            shutil.rmtree(stale_versions)
-                    except (OSError, SystemExit):
-                        pass
+                    set_history_aside(os.path.join(versions_root, 'v1', candidate), versions_root)
             with suppress(OSError):
                 os.unlink(staged)
             sys.stdout.write(candidate)
     elif op == 'export':
-        import shutil
         staged, destination = args[:2]
         roots = [r for r in args[2:] if r]
-        if not roots or os.path.islink(destination):
-            refuse()
-        if os.path.lexists(destination) and not os.path.isfile(destination):
-            refuse()
-        resolved = os.path.realpath(destination)
-        protected = []
-        for root in roots:
-            protected.append(os.path.realpath(root))
-            for sub in ('boards', 'backups', 'trash', 'images', 'locks', 'versions'):
-                child = os.path.join(root, sub)
-                if os.path.lexists(child):
-                    protected.append(os.path.realpath(child))
-        for private in protected:
-            if resolved == private or resolved.startswith(private + '/'):
-                refuse()
-        original, _ = open_plain(staged)
-        with original:
-            with temporary_file(os.path.dirname(destination) or '.', '.omarchyform-export-') as (copy, tmp, _):
-                shutil.copyfileobj(original, copy)
-                sync_file(copy)
-                copy.close()
-                os.replace(tmp, destination)
-                sync_published(destination)
         try:
-            os.unlink(staged)
-        except OSError:
-            pass
+            export_copy(staged, destination, roots)
+        finally:
+            # A copy of the board, pictures and all, whether it got there or not.
+            with suppress(OSError):
+                if stat.S_ISREG(os.lstat(staged).st_mode):
+                    os.unlink(staged)
     elif op == 'discardimages':
         root = args[0]
         if not os.path.isdir(root):

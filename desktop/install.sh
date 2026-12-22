@@ -41,16 +41,35 @@ done
 managed() { grep -q 'X-Omarchyform-Managed=true' -- "$1"; }
 entry_version() { sed -n 's/.*X-Omarchyform-Entry-Version=\([^[:space:]]*\).*/\1/p' -- "$1" | head -1; }
 
+# The sha256 of every one of the three this installer shipped before. An older
+# file is told from an older one somebody has edited since by being exactly one
+# of these; the shipped files themselves are compared directly.
+shipped_before=(
+  bfbf9dc908ef8c53a38b1d3f7585b687d956e5e561c4c952c2f439e8ed0e835c  # omarchyform.desktop 1
+  353744d7ea60a276acf34dd14e4282863cf9253a8d2b6a58b6784712c9a6c9ae  # omarchyform.desktop 2
+  716ed1fb6c43e208f56b4f4d4d5c514c338acab6e21d201d4f09f94cbe043863  # omarchyform-open 1
+  ae4338f881e55574b3d9d4d03ae50be0b1701d48f3757013ea6ff6b6e3d044d3  # omarchyform-open 2
+  ed8b65d5d1d39fd283678666698d78a9d335d718f020a0f47a3e8c04302afea0  # omarchyform-open 2
+)
+as_shipped_before() {
+  local sum
+  sum=$(sha256sum < "$1") || return 1
+  [[ " ${shipped_before[*]} " == *" ${sum%% *} "* ]]
+}
+
 # A file we wrote, edited since by hand — or carrying a missing, malformed,
 # overflowing, or newer version marker. Only a canonical positive version
-# strictly behind the shipped one is upgraded automatically; everything else
-# requires --force.
+# strictly behind the shipped one, as it was shipped, is upgraded
+# automatically; everything else requires --force.
 locally_modified() {
   local shipped installed
   shipped=$(entry_version "$1")
   installed=$(entry_version "$2")
   [[ $shipped =~ ^[1-9][0-9]{0,8}$ && $installed =~ ^[1-9][0-9]{0,8}$ ]] || return 0
-  if (( installed < shipped )); then return 1; fi
+  if (( installed < shipped )); then
+    if as_shipped_before "$2"; then return 1; fi
+    return 0
+  fi
   if (( installed > shipped )); then return 0; fi
   ! cmp -s -- "$1" "$2"
 }

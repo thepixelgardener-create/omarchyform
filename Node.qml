@@ -55,8 +55,9 @@ Item {
         && (node.iy + node.ih) * node.ctl.zoom + node.ctl.camY > 0)
   // The cursor and whatever is being typed in are live wherever they are: the
   // keyboard can walk the selection off the edge of the screen, and it has to
-  // still be the selection when it gets there.
-  readonly property bool live: node.onScreen || node.cursor || node.editing
+  // still be the selection when it gets there. One being taken down (index -1)
+  // draws nothing more while it waits to go.
+  readonly property bool live: node.index >= 0 && (node.onScreen || node.cursor || node.editing)
   // Not drawn when it is not live, which lets the scene graph skip the whole
   // subtree rather than walking thirteen items to decide each one falls
   // outside the viewport. On a three thousand item board this is the
@@ -76,9 +77,29 @@ Item {
   readonly property bool linkSource: node.ctl.linkingFrom === node.iid || node.ctl.gluingFrom === node.iid
   readonly property bool editing: node.index >= 0 && node.ctl.editIndex === node.index
   // The text handed to the preview, bounded independently of the editor.
-  readonly property string previewText: node.itext === "" ? "" : Store.notePreview(node.itext)
+  readonly property int previewLimit: Store.previewLimit(node.width, node.height, node.theme.fontSubtitle)
+  readonly property string previewText: node.itext === "" ? ""
+    : Store.notePreview(node.itext, Math.max(16, Math.min(node.itext.length, node.previewLimit) >> node.ctl.drawing.letterStep))
+  // What this item draws at full detail, for the budget every item on screen
+  // shares (DrawBudget.qml). It is counted once, and taken back when it goes.
+  readonly property int strokes: node.live ? Store.strokeCount(node.kind, node.itexture, node.width, node.height, Store.arrowHead(node.theme.borderWidth).stroke) : 0
+  readonly property int letters: node.live && !node.isLine && !node.isImage ? Math.min(node.itext.length, node.previewLimit) : 0
+  property int strokesCounted: 0
+  property int lettersCounted: 0
+  function weigh(strokes, letters) {
+    if (strokes === node.strokesCounted && letters === node.lettersCounted) return
+    var s = strokes - node.strokesCounted, l = letters - node.lettersCounted
+    node.strokesCounted = strokes
+    node.lettersCounted = letters
+    node.ctl.drawing.weigh(s, l)
+  }
+  onStrokesChanged: node.weigh(node.strokes, node.letters)
+  onLettersChanged: node.weigh(node.strokes, node.letters)
+  Component.onDestruction: if (node.ctl && node.ctl.drawing) node.weigh(0, 0)
   readonly property bool isLine: Store.isLine(node.kind)
   readonly property var lineEnds: node.isLine ? Store.lineEnds(node.ctl.items.get(node.index)) : ({ax: 0, ay: 0, bx: 1, by: 1})
+  readonly property real lineLength: node.isLine
+    ? Math.sqrt(Math.pow((node.lineEnds.bx - node.lineEnds.ax) * node.width, 2) + Math.pow((node.lineEnds.by - node.lineEnds.ay) * node.height, 2)) : 0
   readonly property bool isNote: node.kind === "note"
   // Text with a long unbroken stretch in it is wrapped anywhere, by the note
   // and by its editor: looking for word boundaries in it would hold the whole
@@ -256,13 +277,12 @@ Item {
           capStyle: ShapePath.RoundCap
           joinStyle: ShapePath.RoundJoin
           strokeStyle: node.kind === "dashed-line" ? ShapePath.DashLine : ShapePath.SolidLine
-          dashPattern: [4, 3]
+          dashPattern: Store.dashes(node.lineLength, Store.arrowHead(node.theme.borderWidth).stroke, node.ctl.drawing.strokeStep)
           PathSvg { path: Store.linePath(node.kind, node.width, node.height, node.lineEnds, node.theme.borderWidth) }
         }
       }
     }
   }
-  // qmllint enable unqualified
 
   // Plain and offscreen items allocate no texture geometry.
   Loader {
@@ -278,11 +298,13 @@ Item {
           strokeColor: node.outline
           strokeWidth: node.textureStyle === "dots" ? 1.6 : 1
           capStyle: ShapePath.RoundCap
-          PathSvg { path: Store.texturePath(node.kind, node.textureStyle, node.width, node.height, node.theme.cornerRadius) }
+          PathSvg { path: Store.texturePath(node.kind, node.textureStyle, node.width, node.height, node.theme.cornerRadius, node.ctl.drawing.strokeStep) }
         }
       }
     }
   }
+
+  // qmllint enable unqualified
 
   // A note has a grab strip at the top; shapes read better without.
   // A note gets a rule across the top: the same grab affordance as a filled
@@ -363,21 +385,24 @@ Item {
             // Guarded so the model write cannot bounce back and reset the caret, and
             // so being handed the note when the caret arrives is never an edit.
             onTextChanged: {
-              if (!body.wantsEdit || !node.ctl.canEdit || text === node.itext) return
+              if (body.handing || !body.wantsEdit || !node.ctl.canEdit || text === node.itext || text === body.handed) return
+              body.handed = null
               // A paste into the editor does not go through the clipboard helper's
               // limit, and two pastes would make a note this board then refuses to
               // open. The change is not kept, and is undone once the editor has
               // finished making it.
-              if (text.length > Store.MAX_NOTE_LENGTH) { Qt.callLater(body.refuseOverlong); return }
+              if (text.length > Store.MAX_NOTE_LENGTH || Store.tooManyTabs(text)) { Qt.callLater(body.refuseOverlong); return }
               node.set("itext", text)
               node.ctl.scheduleSave()
             }
             function refuseOverlong() {
-              if (body.text.length <= Store.MAX_NOTE_LENGTH) return
+              const overlong = body.text.length > Store.MAX_NOTE_LENGTH
+              if (!overlong && !Store.tooManyTabs(body.text)) return
               var at = Math.min(body.cursorPosition, node.itext.length)
-              body.text = node.itext
+              body.hand()
               body.cursorPosition = at
-              node.ctl.flash(node.ctl.t("A note holds up to 1 MB of text"))
+              node.ctl.flash(overlong ? node.ctl.t("A note holds up to 1 MB of text")
+                : node.ctl.t("Too many tabs on one line to edit here"))
             }
             onActiveFocusChanged: if (!activeFocus) node.ctl.flushSave()
             // Editing can end without the caret leaving first: another item selected,
@@ -400,9 +425,17 @@ Item {
                 if (!body.readOnly) node.ctl.pasteInto(body)
                 return
               }
+              // Copying goes out through the helper too: see BoardExchange.copyFrom.
+              const cut = event.matches(StandardKey.Cut)
+              if (cut || event.matches(StandardKey.Copy)) {
+                event.accepted = true
+                const from = body.selectionStart, to = body.selectionEnd
+                if (from !== to) node.ctl.copyFrom(body.text.slice(from, to), cut && !body.readOnly ? body : null)
+                return
+              }
               if ((event.modifiers & Qt.ControlModifier) === 0) return
               if (event.key === Qt.Key_N) node.ctl.newBoard()
-              else if (event.key === Qt.Key_S) node.ctl.flushSave()
+              else if (event.key === Qt.Key_S) node.ctl.saveNow()
               else return
               event.accepted = true
             }
@@ -412,11 +445,25 @@ Item {
             // board's version each time the caret arrives, so whatever changed the
             // item meanwhile — an undo restores the note on screen, which reads
             // `itext` directly — is what it shows.
-            function begin() {
-              body.text = node.itext
-              forceActiveFocus()
-              cursorPosition = length
+            // What the editor makes of the note as it is handed over. It gives a
+            // no-break space back as a space, and a line separator as a new
+            // line: only opening a note is not a change to it.
+            property var handed: null
+            function hand() {
+              body.handed = null
+              body.handing = true
+              body.text = Store.editorText(node.itext)
+              body.handing = false
+              body.handed = body.text
             }
+            property bool handing: false
+            function begin() {
+              body.hand()
+              forceActiveFocus()
+              cursorPosition = node.ctl.resumeCaret >= 0 ? Math.min(node.ctl.resumeCaret, length) : length
+              node.ctl.caretAt = cursorPosition
+            }
+            onCursorPositionChanged: if (wantsEdit && !handing) node.ctl.caretAt = cursorPosition
             onCursorRectangleChanged: if (wantsEdit) {
               if (cursorRectangle.y < textViewport.contentY) textViewport.contentY = cursorRectangle.y
               else if (cursorRectangle.y + cursorRectangle.height > textViewport.contentY + textViewport.height)
@@ -437,7 +484,7 @@ Item {
         anchors.margins: node.theme.borderWidth
         width: node.theme.sp(22)
         height: node.theme.sp(14)
-        visible: shown.contentHeight > shown.height && !node.editing
+        visible: !node.editing && (shown.contentHeight > shown.height || node.previewText.length < node.itext.length)
         color: node.theme.tintBorder(node.itint, true)
         radius: node.theme.cornerRadius > 0 ? node.theme.sp(3) : 0
         Text {
@@ -521,6 +568,7 @@ Item {
     onCanceled: { if (dragging) node.ctl.finishPointerEdit(true); dragging = false }
     onDoubleClicked: {
       if (node.isLine || node.isImage || node.ipinned || !node.ctl.canEdit || node.ctl.linkingFrom >= 0) return
+      if (Store.tooManyTabs(node.itext)) { node.ctl.flash(node.ctl.t("Too many tabs on one line to edit here")); return }
       node.ctl.pushUndo()
       node.ctl.editIndex = node.index
     }

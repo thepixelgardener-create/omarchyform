@@ -69,6 +69,9 @@ const dense = (labeled, over = false) => {
   return board(items, links, labeled ? { version: 9 } : {})
 }
 
+const SPREAD = []
+for (let id = 4095; id <= 2147483646; id = Math.floor((id + 1) * 1.25) - 1) SPREAD.push(id)
+
 const fixtures = [
   { name: 'max-line-objects', opens: true,
     text: () => board(grid(S.MAX_ITEMS, 240, (id, x, y) => note(id, x, y, '',
@@ -128,6 +131,17 @@ const fixtures = [
   { name: 'notes-tabs', opens: true, text: () => fullNotes('\t') },
   { name: 'max-items-previews', opens: true,
     text: () => board(filled(grid(S.MAX_ITEMS, 240, (id, x, y) => note(id, x, y, '')), 'w ', 'text')) },
+  // Everything on one spot, so all of it is on screen: textures at the most
+  // strokes one has, the longest dashed lines, and notes full of text. What a
+  // pane draws of them is bounded together (DrawBudget.qml).
+  { name: 'stacked-textures', opens: true,
+    text: () => board(Array.from({ length: S.MAX_ITEMS }, (_, i) => note(i + 1, i % 50, i % 37, '',
+      { kind: 'rect', texture: S.TEXTURES[1 + i % 4], w: 480, h: 480 })), [], { version: 7 }) },
+  { name: 'stacked-dashes', opens: true,
+    text: () => board(Array.from({ length: S.MAX_ITEMS }, (_, i) => note(i + 1, 0, i % 600, '',
+      { kind: 'dashed-line', w: S.MAX_SIZE, h: 60, ax: 0, ay: 0, bx: 1, by: 0 })), [], { version: 8 }) },
+  { name: 'stacked-notes', opens: true,
+    text: () => board(Array.from({ length: S.MAX_ITEMS }, (_, i) => note(i + 1, i % 50, i % 37, 'lorem ipsum '.repeat(334)))) },
   { name: 'one-past-note', opens: false, cliWarning: 'is longer than 1048576 characters',
     text: () => board([note(1, 0, 0, 'a'.repeat(S.MAX_NOTE_LENGTH + 1))]) },
 
@@ -153,6 +167,15 @@ const fixtures = [
     text: () => board([note(1, 0, 0, 'x')], [], { extra: Array(S.MAX_JSON_OPEN - 100).fill(0) }) },
   { name: 'open-list-over', opens: false, cliError: 'is not a board this understands',
     text: () => board([note(1, 0, 0, 'x')], [], { extra: Array(S.MAX_JSON_OPEN + 1).fill(0) }) },
+  // Whole-number keys an object of Qt's keeps in one flat array, chosen so that
+  // it grows to 16 GB: as ids, as names in the file, and many times over.
+  { name: 'spread-ids', opens: true, text: () => board(SPREAD.map((id, i) => note(id, i * 200, 0, 'a'))) },
+  { name: 'spread-names', opens: false, cliError: 'is not a board this understands',
+    text: () => board([note(1, 0, 0, 'x')], [], { extra: Object.fromEntries(SPREAD.map(id => [id, 0])) }) },
+  { name: 'many-names', opens: false, cliError: 'is not a board this understands',
+    text: () => board([note(1, 0, 0, 'x')], [], { extra: Array.from({ length: 50000 }, (_, i) => ({ ['k' + i]: 0 })) }) },
+  { name: 'many-objects', opens: false, cliError: 'is not a board this understands',
+    text: () => board([note(1, 0, 0, 'x')], [], { extra: Array.from({ length: 100 }, () => Array(99000).fill({})) }) },
   { name: 'deep-nesting', opens: false, cliError: 'is not a board this understands',
     text: () => '{"items":[' + '['.repeat(100000) + ']'.repeat(100000) + ']}' },
   { name: 'nesting-at-limit', opens: true,

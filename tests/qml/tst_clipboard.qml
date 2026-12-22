@@ -36,7 +36,7 @@ ShellRoot {
       test.check(test.round < 4, "clipboard failure must not report success")
       test.check(kind === "copy", "copy success feedback")
       test.check(test.read("copied") === test.expected, "exact clipboard bytes including Unicode and trailing newlines")
-      test.check(test.read("copy-argc") === "0", "wl-copy has no text arguments")
+      test.check(test.read("copy-argc") === "2", "wl-copy is told the type and nothing else")
       test.check(test.read("copy-argv").indexOf(test.secret) === -1, "process metadata excludes private text")
       test.round++
       if (test.round === 4) failure.setText("fail")

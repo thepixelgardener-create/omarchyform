@@ -228,6 +228,19 @@ try {
         const left = pixel(image, 32 + x + 100, 32 + 20)
         assert.ok(!((left >> 16) > 180 && (left >> 8 & 255) < 80), 'and one not found fit is not opened')
       }
+      // A board of screenshots is an ordinary one. What is not drawn is not
+      // opened, and does not count.
+      const { solidPng } = require('./image-fixtures')
+      fs.writeFileSync(path.join(images, 'screen.png'), solidPng(3840, 2160))
+      const screens = count => boardFile('screens.json', Array.from({ length: count }, (_, i) =>
+        item(i + 1, 'image', i * 400, 0, { w: 384, h: 216, src: 'screen.png' })))
+      assert.equal(run(['render', screens(6), picture, '--force']).status, 0, 'six 4K screenshots')
+      const many = screens(60), all = run(['render', many, picture, '--force'])
+      assert.equal(all.status, 1)
+      assert.match(all.raw, /too much to draw together/)
+      const some = run(['render', many, picture, '--force', '--only', '2,3'])
+      assert.equal(some.status, 0, some.raw)
+      assert.deepEqual(some.out.picturesDrawn, ['screen.png'])
       console.log('ok — render: a picture is drawn once checked, and one left out is named with the reason')
     }
     {

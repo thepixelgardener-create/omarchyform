@@ -315,7 +315,8 @@ Item {
     onExited: function (code) {
       exchange.sharedImageDone(code === 0 && unbundled.text ? unbundled.text : "",
         code === 9 ? exchange.ctl.t("A picture in that board carries compressed text, which a board will not load; nothing was imported")
-        : code === 11 ? exchange.ctl.t("A picture in that board carries a compressed colour profile; nothing was imported") : "")
+        : code === 11 ? exchange.ctl.t("A picture in that board carries a compressed colour profile; nothing was imported")
+        : code === 14 ? exchange.ctl.t("A picture in that board would take too long to draw; nothing was imported") : "")
     }
   }
 
@@ -479,7 +480,7 @@ Item {
   // that was copied.
   function paste(pane) {
     var target = pane || exchange.ctl
-    if (clipboard.running || imageGrab.running || !target || !target.canEdit) return
+    if (clipboard.running || pasteWaits || imageGrab.running || !target || !target.canEdit) return
     pastePane = target
     pasteBoard = target.currentBoard
     pasteShown = target.docSerial
@@ -510,6 +511,7 @@ Item {
   property bool pasteForField: false
   property var pasteField: null
   property int pasteFieldSerial: 0
+  property bool pasteWaits: false
   // Closing and reopening the same persistent control must not revive its
   // pending paste, even if it is accepting input again when the helper ends.
   Connections {
@@ -523,13 +525,15 @@ Item {
     }
   }
   function pasteInto(pane, field) {
-    if (clipboard.running || imageGrab.running || !field || !field.takesPaste || field.readOnly) return false
+    if (clipboard.running || pasteWaits || imageGrab.running || !field || !field.takesPaste || field.readOnly) return false
     pastePane = pane
     pasteBoard = pane.currentBoard
     pasteFieldSerial = pane.docSerial
     pasteForField = true
     pasteField = field
-    clipboard.running = true
+    // What was cut a moment ago is still on its way out.
+    pasteWaits = copyProc.running
+    if (!pasteWaits) clipboard.running = true
     return true
   }
 
@@ -598,6 +602,12 @@ Item {
         exchange.fail(message, "board")
         return
       }
+      if (code >= 128) {
+        // Stopped part-way: the board may be there, naming these pictures.
+        exchange.pendingLanded = []
+        exchange.fail(exchange.ctl.t("The filesystem helper was stopped before it finished; look for the board before trying again"), "board")
+        return
+      }
       if (code !== 0) { exchange.fail(exchange.ctl.t("Could not save there; choose a location outside the app data folder"), "board"); return }
       exchange.pendingLanded = []
       // Completion signals still belong to the pane that started this operation.
@@ -636,6 +646,35 @@ Item {
     copyPlainText(pane, text, 1)
   }
 
+  // What is selected in a note being typed in. Qt's own copy keeps the text in
+  // the shell and serves it from there, and a program that asks for it and does
+  // not read holds the whole shell up for five seconds, every time.
+  //
+  // `cutting` is the editor it is being cut from, or null. The text leaves the
+  // note once the clipboard has it, if it is still where it was.
+  property var cutField: null
+  property string cutText: ""
+  property int cutFrom: 0
+  property int cutLength: 0
+  function copyFrom(pane, text, cutting) {
+    if (copyProc.running || copyImageProc.running) return false
+    copyPlainText(pane, text, 1)
+    if (cutting) {
+      exchange.cutFrom = cutting.selectionStart
+      exchange.cutLength = cutting.text.length
+      exchange.cutText = text
+      exchange.cutField = cutting
+    }
+    return true
+  }
+  function finishCut(copied) {
+    const field = exchange.cutField, text = exchange.cutText, from = exchange.cutFrom
+    exchange.cutField = null
+    exchange.cutText = ""
+    if (copied && field && field.takesPaste && !field.readOnly && field.text.length === exchange.cutLength
+        && field.text.slice(from, from + text.length) === text) field.remove(from, from + text.length)
+  }
+
   function copyPlainText(pane, text, count) {
     if (text === "") { pane.flash(exchange.ctl.t("nothing written on it to copy"), ""); return }
     exchange.copyPane = pane
@@ -666,6 +705,8 @@ Item {
     }
     onExited: function (code) {
       copyProc.contents = ""
+      exchange.finishCut(code === 0)
+      if (exchange.pasteWaits) { exchange.pasteWaits = false; clipboard.running = true }
       exchange.copyResult(code, code === 0 ? exchange.ctl.tn("Copied", "Copied %1 items", copyProc.copied)
                                            : exchange.ctl.t("Could not reach the clipboard"))
     }
@@ -743,6 +784,7 @@ Item {
     if (code === 7) return exchange.ctl.t("That picture has too many pixels to put on a board")
     if (code === 9) return exchange.ctl.t("That picture carries compressed text, which a board will not load")
     if (code === 11) return exchange.ctl.t("That picture carries a compressed colour profile, which a board will not load")
+    if (code === 14) return exchange.ctl.t("That picture would take too long to draw")
     return fallback
   }
 
