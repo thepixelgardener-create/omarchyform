@@ -21,7 +21,14 @@ ShellRoot {
         rawRunner.command = ["/bin/true"]
         rawRunner.running = true
       } else {
-        test.check(code === 0, "BoardProcess recovers on retry")
+        test.check(code === 0 || code === 137, "BoardProcess recovers on retry")
+        if (code === 0) {
+          // One that is killed did not answer: signal 9 is not an exit of 9,
+          // which has a meaning of its own.
+          rawRunner.command = ["/bin/bash", "-c", "kill -9 $$"]
+          rawRunner.running = true
+          return
+        }
         console.log("PROCESSFAILURE_TESTS_PASSED")
         Qt.quit()
       }

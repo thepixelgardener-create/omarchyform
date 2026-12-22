@@ -542,7 +542,7 @@ function followGlue(items) {
 
 // The ids of the items at `indices`, as a lookup.
 function idsAt(items, indices) {
-  var lookup = {}
+  var lookup = numberMap()
   for (var i = 0; i < indices.length; i++) lookup[items.get(indices[i]).iid] = true
   return lookup
 }
@@ -585,7 +585,7 @@ function unglueMoved(items, indices, together) {
 // them, and every end glued to a shape among them. The lines stay where they
 // are. Answers how many ends would be let go of, and with `apply` lets go.
 function unglueAll(items, indices, apply) {
-  var shapes = {}, lines = {}, ends = 0
+  var shapes = numberMap(), lines = {}, ends = 0
   for (var k = 0; k < indices.length; k++) {
     var m = items.get(indices[k])
     if (isLine(m.kind)) lines[indices[k]] = true
@@ -642,11 +642,16 @@ function normalizeTexture(value) { return TEXTURES.indexOf(value) >= 0 ? value :
 
 // Clip vector strokes to an inset shape. Limit density so huge backgrounds
 // cannot allocate millions of dots. Called only for visible textured items.
-function texturePath(kind, texture, w, h, radius) {
+// `thin` steps coarser, each half the strokes (DrawBudget.qml).
+function textureStep(texture, w, h, thin) {
+  return Math.max(16, Math.max(w, h) / 100, Math.sqrt(w * h / 900))
+    * Math.pow(2, texture === "dots" ? (thin || 0) / 2 : (thin || 0))
+}
+function texturePath(kind, texture, w, h, radius, thin) {
   if (normalizeTexture(texture) === "plain" || kind === "image" || w <= 0 || h <= 0) return ""
   var inset = Math.min(w / 4, h / 4, Math.max(6, radius || 0))
   var rx = w / 2 - inset, ry = h / 2 - inset
-  var step = Math.max(16, Math.max(w, h) / 100, Math.sqrt(w * h / 900))
+  var step = textureStep(texture, w, h, thin)
   var paths = []
   function inside(x, y) {
     return kind === "ellipse" ? x * x / (rx * rx) + y * y / (ry * ry) < 0.96
@@ -691,6 +696,36 @@ function texturePath(kind, texture, w, h, radius) {
   return paths.join(" ")
 }
 
+// A dashed line's pattern, in strokes. Every dash is geometry of its own, and
+// a line can be 141,000 long: 200 of them, 29 KB of board, took more than a
+// gigabyte. So a line has at most MAX_DASHES of them, and longer dashes past
+// that, as it has when the board as a whole is over its budget.
+var MAX_DASHES = 500
+function dashCount(length, stroke) { return Math.min(MAX_DASHES, length / (7 * Math.max(1, stroke))) }
+function dashes(length, stroke, thin) {
+  var scale = Math.max(1, length / (7 * Math.max(1, stroke) * MAX_DASHES)) * Math.pow(2, thin || 0)
+  return [4 * scale, 3 * scale]
+}
+
+// How many strokes an item is drawn with at full detail: near enough, since it
+// is only added up.
+function strokeCount(kind, texture, w, h, stroke) {
+  if (kind === "dashed-line") return Math.ceil(dashCount(Math.sqrt(w * w + h * h), stroke))
+  if (kind === "image" || isLine(kind) || normalizeTexture(texture) === "plain" || !(w > 0 && h > 0)) return 0
+  var step = textureStep(texture, w, h)
+  return Math.ceil(texture === "dots" ? w * h / (step * step)
+    : texture === "ruled" ? h / step : texture === "grid" ? (w + h) / step : (w + 2 * h) / step)
+}
+
+// What one pane draws at full detail: strokes, at about 6 us and 1 KB each,
+// and letters of text, at about 1 us and 300 bytes. Five hundred dotted notes
+// are below it, and 5,000 notes of 120 letters. Past it detail goes a quarter
+// at a time: everything on screen is made again at each step.
+var STROKE_BUDGET = 50000
+var LETTER_BUDGET = 600000
+function thinning(demand, budget) {
+  return demand > budget ? 2 * Math.ceil(Math.log(demand / budget) / Math.LN2 / 2) : 0
+}
 
 // An image lives beside the board rather than inside it: a screenshot in
 // base64 would be megabytes rewritten on every autosave. The item keeps only
@@ -727,7 +762,8 @@ var PICTURE_REFUSALS = {
   "7": "has too many pixels",
   "10": "does not say how large it is",
   "9": "carries compressed text",
-  "11": "carries a compressed colour profile"
+  "11": "carries a compressed colour profile",
+  "14": "would take too long to draw"
 }
 function pictureAnswers(text) {
   var found = Object.create(null)
@@ -1239,9 +1275,22 @@ function linkHint(outcome, color, say) {
 // preview bounded and literal; never interpret it as markup. Saved/editor text
 // remains intact. At most MAX_ITEMS * NOTE_PREVIEW_LIMIT characters reach the
 // inactive note renderers; slicing does not search for delimiters.
+//
+// Nor is more laid out than can show in the note's box, given its size and
+// that of its letters: as many lines as it has room for and two more, of
+// letters a tenth as wide as they are high. That is far narrower than any,
+// which leaves room for the marks that take no width of their own.
 var NOTE_PREVIEW_LIMIT = 4000
-function notePreview(text) {
-  return typeof text === "string" ? text.slice(0, NOTE_PREVIEW_LIMIT) : ""
+function previewLimit(w, h, size) {
+  if (!(size > 0)) return NOTE_PREVIEW_LIMIT
+  return Math.min(NOTE_PREVIEW_LIMIT, Math.ceil(Math.max(1, w) * 10 / size) * (Math.ceil(Math.max(0, h) / size) + 2))
+}
+function notePreview(text, limit) {
+  if (typeof text !== "string") return ""
+  if (limit === undefined || limit >= NOTE_PREVIEW_LIMIT) return text.slice(0, NOTE_PREVIEW_LIMIT)
+  // Not between the two halves of one character.
+  var last = text.charCodeAt(limit - 1)
+  return text.slice(0, last >= 0xd800 && last < 0xdc00 ? limit - 1 : limit)
 }
 
 // ---------------------------------------------------------------- commands
@@ -1374,7 +1423,7 @@ var COMMANDS = [
     also: ["png dark", "dark png", "black background"] },
   { name: "Export a PNG in black and white", key: "", run: "choosePng", arg: "mono", needs: "", group: "png",
     also: ["png mono", "monochrome", "greyscale", "grayscale", "print"] },
-  { name: "Save now", key: "ctrl+s", run: "flushSave", needs: "" },
+  { name: "Save now", key: "ctrl+s", run: "saveNow", needs: "" },
   // The board as it stood at earlier saves. A family whose members are not in
   // this table: they are the versions the board has, listed when it is opened
   // (versionChoices).
@@ -1764,6 +1813,7 @@ function displayStrings() {
   add(tooManyRows({ links: { length: MAX_LINKS + 1 } }))
   add(DAMAGE_SYMLINK)
   add(DAMAGE_LARGE)
+  add(DAMAGE_UNCHECKED)
   return found
 }
 
@@ -1836,7 +1886,7 @@ var COMMAND_ICONS = {
   exportBoard: "\uf045",
   exportBoardPlain: "\uf045",
   choosePng: "\uf03e",
-  flushSave: "\uf0c7",
+  saveNow: "\uf0c7",
   conflictUseDisk: "\uf0a0",
   conflictSaveCopy: "\uf0c5",
   conflictReplaceDisk: "\uf0c7",
@@ -2097,6 +2147,20 @@ function syncItems(items, rows) {
 // and it is the next id of a board that has run out of new ones (newIds).
 var MAX_ID = 2147483646
 
+// A lookup by id. Not `{}`: Qt keeps an object's whole-number keys in a flat
+// array whenever each new one is no more than about a quarter past the last,
+// so sixty chosen ids (4095, 5119, 6399…) ask for 16 GB and end the shell, and
+// ended it again at every start, on the board it opened with. One key far out
+// makes the object keep its keys one by one from the beginning, and it goes on
+// doing so once that key is gone. A Map would do as well and is 30 times
+// slower here.
+function numberMap() {
+  var sparse = {}
+  sparse[4294967294] = 0
+  delete sparse[4294967294]
+  return sparse
+}
+
 function isItemId(id) {
   return id >= 1 && id <= MAX_ID && Math.floor(id) === id
 }
@@ -2112,8 +2176,8 @@ function fillItems(items, rows) {
 function itemModelRows(rows) {
   var made = []
   if (!rows) return made
-  var used = {}
-  var reserved = {}
+  var used = numberMap()
+  var reserved = numberMap()
   for (var r = 0; r < rows.length; r++) {
     var existing = num(rows[r].id, 0)
     if (isItemId(existing)) reserved[existing] = true
@@ -2140,20 +2204,30 @@ function itemModelRows(rows) {
       ih: clampSize(num(n.h, 140)),
       itint: normalizeTint(n.tint || n.color),
       itexture: kind === "image" ? "plain" : normalizeTexture(n.texture),
-      itext: typeof n.text === "string" ? n.text : "",
+      itext: typeof n.text === "string" ? wholeText(n.text) : "",
       ipinned: n.pinned === true,
       isrc: kind === "image" ? n.src : ""
     }, glueRoles({ kind: kind, from: n.from, to: n.to })))
   }
   // Glue holds only to an item on this board that can take it, and never to
   // the line itself; anything else is let go of as the board is read.
-  var holds = {}
+  var holds = numberMap()
   for (var h = 0; h < made.length; h++) if (canHoldGlue(made[h])) holds[made[h].iid] = true
   for (var m = 0; m < made.length; m++) {
     if (!holds[made[m].aon] || made[m].aon === made[m].iid) made[m].aon = 0
     if (!holds[made[m].bon] || made[m].bon === made[m].iid) made[m].bon = 0
   }
   return made
+}
+
+// Half of a surrogate pair is not a character and no file can hold it: saved,
+// it becomes U+FFFD, and the board then looked like one somebody else had
+// written. It becomes that as it is read instead.
+var LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?:^|[^\ud800-\udbff])[\udc00-\udfff]/
+function wholeText(text) {
+  if (!LONE_SURROGATE.test(text)) return text
+  return text.replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g,
+    function (found) { return found.length === 2 ? found : "\ufffd" })
 }
 
 // Adds made rows to the model from `from` on, until they are all in or `ms`
@@ -2184,7 +2258,7 @@ function appendRows(items, made, from, ms) {
 function fillLinks(links, items, rows) {
   links.clear()
   if (!rows || !rows.length) return
-  var seen = {}, made = []
+  var seen = numberMap(), made = []
   // One index of the items, rather than a scan of them per endpoint: loading a
   // board was costing time proportional to items times connectors.
   var byId = idIndex(items), count = items.count
@@ -2223,7 +2297,7 @@ function indexOfId(items, id) {
 
 // An id -> index map, which the canvas keeps until rows come, go or move.
 function idIndex(items) {
-  var map = {}
+  var map = numberMap()
   for (var i = 0; i < items.count; i++) map[items.get(i).iid] = i
   return map
 }
@@ -2248,7 +2322,7 @@ function newIds(items, next, count) {
     for (var i = 0; i < count; i++) ids.push(next + i)
     return { ids: ids, next: next + count }
   }
-  var used = {}
+  var used = numberMap()
   for (var r = 0; r < items.count; r++) used[items.get(r).iid] = true
   for (var id = 1; ids.length < count; id++) if (!used[id]) ids.push(id)
   return { ids: ids, next: MAX_ID + 1 }
@@ -2307,10 +2381,36 @@ function fitPaste(text, kept, limit, lines) {
 // it froze the shell long enough on the desktop for the compositor to offer to
 // kill it. Wrapped anywhere it takes 53ms. A run this long already breaks
 // mid-word, so only the rest of such a note looks any different for it.
+//
+// A no-break space is not somewhere to break, though \s in a pattern takes it
+// for a space: 256 KB of them held every keystroke for 11 seconds. Each run
+// is looked at from where it would end, so most of the text is not read.
 var LONG_RUN = 256
-var LONG_RUN_PATTERN = new RegExp("\\S{" + LONG_RUN + "}")
+function breaksLine(code) {
+  return code === 32 || (code >= 9 && code <= 13) || (code >= 0x2000 && code <= 0x200a && code !== 0x2007)
+    || code === 0x2028 || code === 0x2029 || code === 0x3000 || code === 0x1680 || code === 0x205f
+}
 function hasLongRun(text) {
-  return typeof text === "string" && text.length >= LONG_RUN && LONG_RUN_PATTERN.test(text)
+  if (typeof text !== "string") return false
+  for (var end = LONG_RUN - 1; end < text.length;) {
+    var at = end
+    while (at > end - LONG_RUN && !breaksLine(text.charCodeAt(at))) at--
+    if (at === end - LONG_RUN) return true
+    end = at + LONG_RUN
+  }
+  return false
+}
+
+// The editor draws a paragraph in a time that grows with the square of its
+// lines and tabs: 512 KB of tabs took 47 seconds to open. Lines a character of
+// its own breaks (U+2028) are handed to it as paragraphs, which is what it
+// gives back, and a paragraph with more tabs than this is not edited here.
+var MAX_PARAGRAPH_TABS = 32768
+function editorText(text) { return text.replace(/[\u000b\u000c\u2028\u2029]/g, "\n") }
+function tooManyTabs(text) {
+  function tabs(s) { return (s.match(/\t/g) || []).length }
+  return text.length > MAX_PARAGRAPH_TABS && tabs(text) > MAX_PARAGRAPH_TABS
+    && text.split("\n").some(function (line) { return line.length > MAX_PARAGRAPH_TABS && tabs(line) > MAX_PARAGRAPH_TABS })
 }
 
 // Where in a board's rows the first item is whose text is longer than a note
@@ -2356,6 +2456,7 @@ var TOO_LARGE = "larger than " + MAX_BOARD_BYTES / 1048576 + " MB"
 // board's name, as boardLimit's reasons are.
 var DAMAGE_SYMLINK = "goes through a symlink"
 var DAMAGE_LARGE = "is " + TOO_LARGE
+var DAMAGE_UNCHECKED = "could not be checked"
 // What a picture the helper gave no answer about is said to be.
 var UNCHECKED_PICTURE = "could not be checked"
 
@@ -2375,8 +2476,49 @@ var MAX_JSON_OPEN = 100000
 // counting them; anything else is walked, strings stepped over. The walk refuses
 // anything nested deeper than the parser goes, rather than keep every level:
 // the parser stops there.
+//
+// Three more things cost far more than their bytes. A whole number for a key
+// is the 16 GB of numberMap above, inside the parser where nothing can be done
+// about it: nothing this writes has one. Keys of many different names, in one
+// object or in many, take time that grows with the square of them: 39 seconds
+// for 50,000 in 750 KB, where a board has some thirty. And every object and
+// list closed again has still been made: a board from before 0.4.11 with a full
+// history in it, 16 MB of moves, has over a million, and takes a second to read.
+var MAX_JSON_NAMES = 4000
+var MAX_JSON_MADE = 1250000
+var NUMBER_KEY = /"(?:[0-9]|\\u003[0-9])+"[ \t\r\n]*:/
+
+// Whether keys have more than MAX_JSON_NAMES different names. A quote with a
+// colon after it ends a key, unless it is an escaped one inside a string.
+function manyNames(text) {
+  var colons = 0, at = -1
+  while (colons <= MAX_JSON_NAMES && (at = text.indexOf(":", at + 1)) >= 0) colons++
+  if (colons <= MAX_JSON_NAMES) return false
+  var seen = Object.create(null), names = 0
+  function escaped(quote) {
+    var from = quote
+    while (from > 0 && text.charCodeAt(from - 1) === 92) from--
+    return (quote - from) % 2 === 1
+  }
+  function more(end) {
+    if (text.charCodeAt(end - 1) === 92 && escaped(end)) return false
+    var start = text.lastIndexOf('"', end - 1)
+    var name = text.slice(start + 1, end)
+    // The rest of a name with an escaped quote in it: counted each time.
+    if (seen[name] === true && text.charCodeAt(start - 1) !== 92) return false
+    seen[name] = true
+    return ++names > MAX_JSON_NAMES
+  }
+  for (at = text.indexOf('":'); at >= 0; at = text.indexOf('":', at + 2)) if (more(at)) return true
+  // The same with room before the colon, which no writer here leaves.
+  var spaced = /"[ \t\r\n]+:/g, found
+  while ((found = spaced.exec(text)) !== null) if (more(found.index)) return true
+  return false
+}
+
 function jsonFits(text) {
   text = String(text)
+  if (NUMBER_KEY.test(text) || manyNames(text)) return false
   var seen = 0, at = -1
   while (seen < MAX_JSON_OPEN && (at = text.indexOf(",", at + 1)) >= 0) seen++
   at = -1
@@ -2389,7 +2531,7 @@ function jsonFits(text) {
   // Inside a string, consume ordinary characters or whole escape pairs.
   // Bound the match below: a regexp over all 32 MiB can exhaust V8's stack.
   var stringPart = /^(?:[^"\\]|\\[\s\S])+/g
-  var open = [], held = 0, n = text.length
+  var open = [], held = 0, made = 0, n = text.length
   for (var i = 0; i < n; i++) {
     var c = text.charCodeAt(i)
     if (c === 34) {
@@ -2414,30 +2556,35 @@ function jsonFits(text) {
       i = end
       continue
     }
-    if (c === 91) { if (open.length >= 1024) return false; open.push(1); held++ }
+    if (c === 91) { if (open.length >= 1024) return false; open.push(1); held++; made++ }
     else if (c === 123) {
       if (open.length >= 1024) return false
       open.push(0)
+      made++
       fields.lastIndex = i + 1
       if (fields.test(text)) i = fields.lastIndex - 1
     }
     else if (c === 44) { if (open.length > 0 && open[open.length - 1] > 0) { open[open.length - 1]++; held++ } }
     else if (c === 93 || c === 125) held -= open.length > 0 ? open.pop() : 0
     else continue
-    if (held > MAX_JSON_OPEN) return false
+    if (held > MAX_JSON_OPEN || made > MAX_JSON_MADE) return false
   }
   return true
 }
 
 // JSON.parse, for text from anywhere but this script: one that would hold too
 // much at once throws the way unreadable text does.
+// Whether the last text was refused before it was read: asking jsonFits again
+// for the reason held the shell twice as long.
+var jsonRefused = false
 function parseJson(text) {
-  if (!jsonFits(text)) throw new SyntaxError("JSON holds more at once than can be read")
+  jsonRefused = !jsonFits(text)
+  if (jsonRefused) throw new SyntaxError("JSON holds more at once than can be read")
   return JSON.parse(text)
 }
 
 // What a board that jsonFits turns away is said to have.
-var TOO_LONG_LIST = "has a list too long to read"
+var TOO_LONG_LIST = "is built in a way that is not safe to read"
 
 // Why a board's rows are more than a board holds, or "". Counted as they are in
 // the file, before anything is dropped as unusable: they all cost reading.
@@ -2455,7 +2602,7 @@ var NON_ASCII = /[^\x00-\x7f]/
 // Count bytes without building an encoded copy. An unpaired surrogate is
 // replaced by U+FFFD in UTF-8. Stop as soon as the caller's budget is gone.
 function utf8Bytes(text, stopAfter) {
-  if (stopAfter === undefined && !NON_ASCII.test(text)) return text.length
+  if (!NON_ASCII.test(text)) return text.length
   var bytes = 0
   for (var at = 0; at < text.length; at++) {
     var c = text.charCodeAt(at)
@@ -2496,7 +2643,7 @@ var LINK_BREAK = /[\r\n\t\u2028\u2029]/
 function linkLabel(text) {
   if (!text) return ""
   if (LINK_BREAK.test(text)) text = text.replace(/\r\n|[\r\n\t\u2028\u2029]/g, " ")
-  return text.trim()
+  return wholeText(text.trim())
 }
 
 // Why a board cannot be opened as it is, said after its name, or "". Such a
@@ -2508,7 +2655,7 @@ function linkLabel(text) {
 function admitBoard(raw) {
   var data = readFile(raw)
   if (data !== null) return admitRead(data)
-  return { data: null, refused: jsonFits(raw) ? "" : TOO_LONG_LIST }
+  return { data: null, refused: jsonRefused ? TOO_LONG_LIST : "" }
 }
 
 // The same for a board readFile has already made of a text, so that a text
@@ -2871,6 +3018,10 @@ function displayName(entry) {
   return b.slice(-5) === ".json" ? b.slice(0, -5) : b
 }
 
+// The browser works through all of it at every letter searched for, so it holds
+// this many and says so past that. The rest are still on disk.
+var MAX_LISTED = 20000
+
 // Output of: find <root> -mindepth 1 -printf "%y\t%P\n"
 // Anything that is neither a directory nor a .json board is ignored, so a
 // stray file in the tree cannot become a broken entry.
@@ -2878,7 +3029,7 @@ function parseListing(out) {
   var rows = []
   if (!out) return rows
   var lines = out.split("\n")
-  for (var i = 0; i < lines.length; i++) {
+  for (var i = 0; i < lines.length && rows.length < MAX_LISTED; i++) {
     var tab = lines[i].indexOf("\t")
     if (tab < 0) continue
     var type = lines[i].slice(0, tab)
@@ -2954,8 +3105,15 @@ function filterEntries(entries, dir, query) {
 // A name typed by a person, on its way to becoming a path segment.
 function nameIsValid(name) {
   if (!name) return false
-  if (name === "." || name === "..") return false
-  return !/[\/\\\x00-\x1f\x7f]/.test(name)
+  // A backslash is part of a name here, if not one a person would type.
+  return segmentIsValid(name) && name.indexOf("\\") < 0
+}
+
+// A name that is already a path segment on disk: what the helper takes for
+// one (BoardFiles.py, confined). The two have to agree. A board the helper put
+// in the trash and this could not name left an index neither would touch.
+function segmentIsValid(name) {
+  return !!name && name !== "." && name !== ".." && !/[\/\x00-\x1f\x7f]/.test(name) && wholeText(name) === name
 }
 
 // The name of the lock for a board, from the board's path.
@@ -2971,15 +3129,35 @@ function nameIsValid(name) {
 // actually called `work__a.json` used to map to one lock, so two unrelated
 // boards waited on each other. Encoding is reversible, so no two paths share a
 // key, and a lock file can still be read back to the board it belongs to.
+//
+// Unless it would not fit: a file name holds 255 bytes, and a Cyrillic letter
+// costs six of them encoded and a CJK one nine, so a board with an ordinary
+// long name could be made, renamed and opened but never saved. A key that long
+// keeps its start and ends in a hash of the whole path. "+" is never in an
+// encoded path, so it is no other board's own key; two long ones that did
+// share a hash would only wait on each other.
+var MAX_LOCK_KEY = 240
+
 function lockKey(path) {
-  return encodeURIComponent(path)
+  var key = encodeURIComponent(path)
+  if (key.length <= MAX_LOCK_KEY) return key
+  // Two 32-bit FNV-1a hashes from different starts. Multiplied in halves:
+  // Math.imul is not in every engine this runs in.
+  function hash(value) {
+    for (var i = 0; i < key.length; i++) {
+      value ^= key.charCodeAt(i)
+      value = ((value & 0xffff) * 0x01000193 + ((((value >>> 16) * 0x01000193) & 0xffff) << 16)) >>> 0
+    }
+    return ("0000000" + value.toString(16)).slice(-8)
+  }
+  return key.slice(0, 200).replace(/%[0-9A-F]?$/, "") + "+" + hash(0x811c9dc5) + hash(0x01234567)
 }
 
 // Relative paths in state/trash may have been edited outside the application.
 function safeRelative(path) {
   if (typeof path !== "string" || !path) return false
   var parts = path.split("/")
-  for (var i = 0; i < parts.length; i++) if (!nameIsValid(parts[i])) return false
+  for (var i = 0; i < parts.length; i++) if (!segmentIsValid(parts[i])) return false
   return true
 }
 
@@ -3012,7 +3190,7 @@ function trashEntriesOf(parsed) {
   for (var i = 0; i < parsed.entries.length; i++) {
     var e = parsed.entries[i]
     if (!e || typeof e !== "object") continue
-    if (typeof e.file !== "string" || !nameIsValid(e.file)) continue
+    if (typeof e.file !== "string" || !segmentIsValid(e.file)) continue
     // A hand-edited index must never offer itself or a retained original
     // for restore or permanent deletion.
     if (e.file === "index.json" || /^\.omarchyform-(?:(?:park|move)-)?[a-z0-9_]{8}$/.test(e.file)) continue
@@ -3050,7 +3228,7 @@ function recoverTrash(entries, listing) {
     var file = lines[i].slice(2)
     if (/^\d{8}-\d{6}-/.test(file)) { legacy[file] = true; continue }
     var match = pattern.exec(file)
-    if (!match || !nameIsValid(file) || /~(?![01])/.test(match[2])) continue
+    if (!match || !segmentIsValid(file) || /~(?![01])/.test(match[2])) continue
     var path = match[2].replace(/~1/g, "/").replace(/~0/g, "~")
     if (!safeRelative(path) || !/^[df]\t/.test(lines[i])) continue
     present[file] = { file: file, path: path, dir: lines[i][0] === "d", at: match[1] }
@@ -3215,6 +3393,11 @@ function copyText(items, indices) {
     if (typeof n.itext === "string" && n.itext !== "") parts.push(n.itext)
   }
   return parts.join("\n\n")
+}
+
+// A path as the URL Qt opens it by. A home folder may have a # in its name.
+function fileUrl(path) {
+  return "file://" + encodeURI(wholeText(path)).replace(/#/g, "%23").replace(/\?/g, "%3F")
 }
 
 // A dropped URL is untrusted text from another application. Only a plain local
@@ -3404,7 +3587,10 @@ function connectorsInView(byId, rows, ends, left, top, right, bottom, head, gap,
 // two adjacent captions that share a cell at their edges can both be shown.
 // A cell holds the corners of only a handful of nonintersecting boxes.
 function connectorLabels(lines, marked, metrics, zoom, camX, camY, scale, width, viewHeight) {
-  var centers = {}, cells = {}, labels = [], widths = Object.create(null)
+  // On screen there are a few hundred cells. An export has all there are, and
+  // where they lie is the board's to choose (numberMap).
+  var cellMap = width === undefined ? numberMap : function () { return {} }
+  var centers = cellMap(), cells = cellMap(), labels = [], widths = Object.create(null)
   // Keep the text at reading size when zoomed out. Tighten only its padding
   // so adjacent branches can still show both outcomes at the smallest zoom.
   var height = Math.ceil(metrics.height) + (zoom < 1 ? 3 : 6)
@@ -3437,7 +3623,7 @@ function connectorLabels(lines, marked, metrics, zoom, camX, camY, scale, width,
         if (x + margin < 0 || x - margin > width) continue
       }
       var r = Math.floor(y / cell), c = Math.floor(x / cell)
-      var used = centers[r] || (centers[r] = {})
+      var used = centers[r] || (centers[r] = cellMap())
       if (used[c]) continue
       used[c] = true
       // If the midpoint is already covered, even the narrowest possible
@@ -3461,7 +3647,7 @@ function connectorLabels(lines, marked, metrics, zoom, camX, camY, scale, width,
       if (taken) continue
       var box = { link: g, left: left, top: top, w: w, h: height, highlight: highlight }
       for (var row = y0; row <= y1; row++) {
-        var occupied = cells[row] || (cells[row] = {})
+        var occupied = cells[row] || (cells[row] = cellMap())
         for (var col = x0; col <= x1; col++) {
           if (occupied[col]) occupied[col].push(box)
           else occupied[col] = [box]

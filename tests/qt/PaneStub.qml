@@ -1,4 +1,5 @@
 import QtQuick
+import "../.."
 import "../../BoardStore.js" as Store
 
 // A stand-in for the pane, BoardPane.qml: the controller a Board reads as ctl.
@@ -70,6 +71,7 @@ Item {
   property int removeCount: 0
   property int minItemSize: 60
   property bool culling: false
+  property DrawBudget drawing: DrawBudget {}
   // ---- one pane of one, which is the board as it has always been
   property bool active: true
   property bool split: false
@@ -125,6 +127,9 @@ Item {
   function save(quiet) { ctl.saveCount++ }
   function scheduleSave() { ctl.saveCount++ }
   function flushSave() {}
+  function saveNow() {}
+  function strayKey() { return false }
+  function report(text) {}
   function stopEditing() { ctl.editIndex = -1 }
   function editSelected() { if (ctl.selectedLink) ctl.beginLinkEdit(); else ctl.editIndex = ctl.selectedIndex }
   function addItem(kind, x, y) {
@@ -263,6 +268,14 @@ Item {
   // field asked rather than pasted for itself.
   property var pastedInto: null
   property int pasteAsks: 0
+  property string copiedOut: ""
+  property int caretAt: 0
+  property int resumeCaret: -1
+  function copyFrom(text, cutting) {
+    copiedOut = text
+    if (cutting) cutting.remove(cutting.selectionStart, cutting.selectionEnd)
+    return true
+  }
   function pasteInto(field) { pasteAsks++; pastedInto = field }
   property var pastedImages: []
   function pasteImage(name, w, h) { pastedImages = pastedImages.concat([[name, w, h]]) }

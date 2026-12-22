@@ -52,42 +52,26 @@ max_board_image_bytes=33554432
 # mentions the size. PNG, GIF and BMP each put them at a fixed offset, which is
 # exact and needs nothing installed.
 #
-# JPEG needs a marker walk; WebP puts the canvas in its first image header.
+# JPEG needs a marker search; WebP puts the canvas in its first image header.
 # No raster or compressed metadata is decoded here. Unknown/truncated headers
 # answer nothing, and every check refuses them: landing with 10
 # (refuse_huge_pictures), and the aggregate import check with 10 too.
+#
+# A third word follows when a pixel is not the ordinary four bytes: "2" for a
+# 16-bit PNG, which Qt keeps at eight, or "costly" for a JPEG drawn over too
+# many times (jpeg_facts in BoardFiles.py).
 image_pixels() {
   local path=$1 kind=$2
   local -a b
   case "$kind" in
     jpg)
-      # Walk length-delimited segments to SOF, never into entropy-coded data.
-      # Consume the bounded file even after finding SOF to avoid SIGPIPE under
-      # pipefail. Only a handful of header bytes are retained by awk.
-      od -An -v -tu1 -w64 -- "$path" | awk '
-        BEGIN { state = "ff" }
-        { for (i = 1; i <= NF; i++) {
-          b = $i + 0
-          if (state == "done" || state == "bad") continue
-          if (skip > 0) { skip--; continue }
-          if (state == "ff") { state = b == 255 ? "marker" : "bad" }
-          else if (state == "marker") {
-            if (b == 255) continue
-            if (b == 216 || b == 1 || (b >= 208 && b <= 215)) { state = "ff"; continue }
-            if (b == 0 || b == 217 || b == 218) { state = "bad"; continue }
-            sof = b >= 192 && b <= 207 && b != 196 && b != 200 && b != 204
-            state = "length1"
-          } else if (state == "length1") { size = b * 256; state = "length2" }
-          else if (state == "length2") {
-            size += b
-            if (size < 2 || (sof && size < 8)) { state = "bad"; continue }
-            if (sof) { got = 0; state = "frame" }
-            else { skip = size - 2; state = "ff" }
-          } else if (state == "frame") {
-            h[got++] = b
-            if (got == 5) { print h[3] * 256 + h[4], h[1] * 256 + h[2]; state = "done" }
-          }
-        } }'
+      # The size is in whichever segment is the frame header, so this one is
+      # read by marker (jpeg_facts), which counts its scans in the same pass.
+      local verdict width height
+      read -r verdict width height < <(picture_facts "$path" jpg) || true
+      [[ $verdict != costly ]] || { printf '0 0 costly'; return 0; }
+      [[ $verdict == clean ]] || return 1
+      printf '%s %s' "$width" "$height"
       ;;
     webp)
       read -ra b < <(od -An -v -tu1 -N30 -- "$path" | tr '\n' ' ') || true
@@ -103,11 +87,13 @@ image_pixels() {
       fi
       ;;
     png)
-      # IHDR is the first chunk: width then height, big-endian, at offset 16.
-      read -ra b < <(od -An -tu1 -j16 -N8 -- "$path" | tr -s ' ')
-      (( ${#b[@]} == 8 )) || return 1
-      printf '%s %s' $(( (b[0]<<24)|(b[1]<<16)|(b[2]<<8)|b[3] )) \
-                     $(( (b[4]<<24)|(b[5]<<16)|(b[6]<<8)|b[7] ))
+      # IHDR is the first chunk: width then height, big-endian, at offset 16,
+      # and the bits in a channel after them.
+      read -ra b < <(od -An -tu1 -j16 -N9 -- "$path" | tr -s ' ')
+      (( ${#b[@]} == 9 )) || return 1
+      printf '%s %s %s' $(( (b[0]<<24)|(b[1]<<16)|(b[2]<<8)|b[3] )) \
+                        $(( (b[4]<<24)|(b[5]<<16)|(b[6]<<8)|b[7] )) \
+                        $(( b[8] > 8 ? 2 : 1 ))
       ;;
     gif)
       # Logical screen descriptor: width then height, little-endian, offset 6.
@@ -128,19 +114,26 @@ image_pixels() {
   esac
 }
 
+# What the bytes of a picture say about decoding it: BoardFiles.py's `picture`,
+# which is asked on stdin like every other operation of it, never by argument.
+picture_facts() {
+  printf 'picture\0002\0%s\0%s\0' "$1" "$2" | python3 "${BASH_SOURCE[0]%/*}/BoardFiles.py"
+}
+
 # Exit 7 is "too many pixels", which is a different thing to say than exit 5 and
 # needs saying: the file on disk may be tiny.
 refuse_huge_pictures() {
-  local dimensions width height
+  local dimensions width height weight
   # A header too short or too strange to say how big the picture is answers 10,
   # as it does in imagebudget: a size nobody can read is not taken on trust.
   # Landed, it drew as nothing and made every copy of its board unimportable.
   dimensions=$(image_pixels "$1" "$2") || exit 10
-  read -r width height <<< "$dimensions"
+  read -r width height weight <<< "$dimensions"
+  [[ $weight != costly ]] || exit 14
   [[ $width =~ ^[0-9]+$ && $height =~ ^[0-9]+$ ]] || exit 10
   (( width > 0 && height > 0 )) || exit 7
   (( width <= max_image_side && height <= max_image_side )) || exit 7
-  (( width * height <= max_image_pixels )) || exit 7
+  (( width * height * ${weight:-1} <= max_image_pixels )) || exit 7
 }
 
 # What a PNG may ask its reader to inflate, which the pixel count says nothing
@@ -152,59 +145,20 @@ refuse_huge_pictures() {
 # colour profiles are compressed too: refuse them (exit 11), rather than let
 # tiny encoded profiles bypass that accounting on every repeated image node.
 #
-# A file without any of these names cannot hold one of these chunks, which is
-# every ordinary picture, and that is all it costs. One with the name is walked
-# chunk by chunk, so the same four bytes inside the image data are not taken
-# for a chunk. The walk is one pass over the bytes, so what it costs is set by
-# the file's size, which is already held to max_image_bytes, rather than by how
-# many chunks someone packed into it. Exit 9 says the picture carries
-# compressed text; a walk that does not reach IEND says the same.
-refuse_compressed_text() {
-  local path=$1 kind=$2 found=0 verdict
-  [[ $kind == png ]] || return 0
-  LC_ALL=C grep -q -a -F -e zTXt -e iTXt -e iCCP -- "$path" || found=$?
-  (( found != 1 )) || return 0
-  (( found == 0 )) || exit 9
-  # After the signature: a 4-byte length, a 4-byte name, the data, a 4-byte CRC.
-  verdict=$(timeout 30 od -An -v -tu1 -w64 -j8 -- "$path" | awk '
-    function decide(answer) { print answer; decided = 1; exit }
-    BEGIN { state = "head"; got = 0 }
-    {
-      for (i = 1; i <= NF; i++) {
-        if (state == "skip") {
-          # Whole lines at a time: this is where the image data goes by.
-          if (skip >= NF - i + 1) { skip -= NF - i + 1; break }
-          i += skip; skip = 0; state = "head"
-          if (i > NF) break
-        }
-        b = $i + 0
-        if (state == "head") {
-          h[got++] = b
-          if (got < 8) continue
-          got = 0
-          size = ((h[0] * 256 + h[1]) * 256 + h[2]) * 256 + h[3]
-          name = h[4] " " h[5] " " h[6] " " h[7]
-          if (name == "122 84 88 116") decide("compressed")      # zTXt
-          if (name == "105 67 67 80") decide("profile")           # iCCP
-          if (name == "73 69 78 68") decide("clean")             # IEND
-          if (name == "105 84 88 116") { state = "keyword"; left = size; keyword = 0 }  # iTXt
-          else { state = "skip"; skip = size + 4 }
-        } else if (state == "keyword") {
-          # An iTXt keyword is 1 to 79 bytes and a NUL; the flag after it says
-          # whether the text is compressed.
-          left--
-          if (b == 0) { if (keyword < 1 || left < 1) decide("compressed"); state = "flag" }
-          else if (++keyword > 79 || left < 1) decide("compressed")
-        } else if (state == "flag") {
-          left--
-          if (b != 0) decide("compressed")
-          state = "skip"; skip = left + 4
-        }
-      }
-    }
-    # Out of bytes before IEND: cut short, or cut off by the timeout.
-    END { if (!decided) print "unfinished" }') || true
+# The chunks are walked, so the same four bytes inside the image data are not
+# taken for one. Exit 9 says the picture carries compressed text, or is cut
+# short with one of those names in it.
+#
+# The same reading answers what the image data itself asks for: a PNG that
+# inflates to far more than its rows, or a GIF whose codes stand for far more
+# than its pixels, keeps the one thread that decodes the whole shell's pictures
+# busy for minutes (exit 14). A JPEG's scans were counted with its size.
+refuse_expansion() {
+  local path=$1 kind=$2 verdict
+  [[ $kind == png || $kind == gif ]] || return 0
+  verdict=$(picture_facts "$path" "$kind") || exit 10
   [[ $verdict != profile ]] || exit 11
+  [[ $verdict != costly ]] || exit 14
   [[ $verdict == clean ]] || exit 9
 }
 
@@ -218,7 +172,7 @@ picture_verdict() (
   (( size <= max_image_bytes )) || exit 5
   kind=$(image_extension "$1") || exit 4
   refuse_huge_pictures "$1" "$kind"
-  refuse_compressed_text "$1" "$kind"
+  refuse_expansion "$1" "$kind"
 )
 
 # A name for a picture about to be written, without its extension. The caller
@@ -277,8 +231,9 @@ case "$operation" in
     # The clipboard picks the format; this picks the name and the folder, so
     # nothing the clipboard says can steer where the bytes land. Exit 4 means
     # there is no image on it, which is the caller's cue to try text instead;
-    # 9 that the picture carries compressed text (refuse_compressed_text), 10
-    # that its header does not say how large it is.
+    # 9 that the picture carries compressed text (refuse_expansion), 10
+    # that its header does not say how large it is, 14 that it would take the
+    # shell too long to decode.
     images_root=$1 base_name=$2
     plain_name "$base_name"
     mime=$(timeout 5 wl-paste --list-types 2>/dev/null | grep -m1 -E '^image/(png|jpeg|webp|gif|bmp)$' || true)
@@ -304,7 +259,7 @@ case "$operation" in
     extension=$(image_extension "$temporary") || exit 8
     confined "$images_root" "$base_name.$extension"
     refuse_huge_pictures "$temporary" "$extension"
-    refuse_compressed_text "$temporary" "$extension"
+    refuse_expansion "$temporary" "$extension"
     place_new "$temporary" "$images_root/$base_name.$extension"
     printf '%s' "$base_name.$extension"
     ;;
@@ -325,12 +280,14 @@ case "$operation" in
     ;;
   clipcopy)
     # wl-copy forks and keeps serving the clipboard for as long as it owns it,
-    # so this is deliberately not wrapped in a timeout: killing it would take
-    # the clipboard contents with it.
+    # so the timeout is only for getting that far: a compositor that does not
+    # answer. The process left serving is not timeout's child, and stays.
+    # The type is said rather than left for wl-copy to guess from the bytes: a
+    # note that reads as HTML would be offered, and pasted elsewhere, as HTML.
     # Inherit the caller's stdin all the way to wl-copy. Neither process may
     # carry private note contents in its command-line arguments.
     (( $# == 0 )) || exit 2
-    wl-copy
+    timeout 10 wl-copy --type text/plain
     ;;
   clipcopyimage)
     # The name comes out of a board file, so it is validated the same way
@@ -348,7 +305,7 @@ case "$operation" in
     esac
     # Both read the picture; nothing in this pipeline writes it.
     # shellcheck disable=SC2094
-    wl-copy --type "$mime" < "$images_root/$picture"
+    timeout 10 wl-copy --type "$mime" < "$images_root/$picture"
     ;;
   importimage)
     # A dropped path is untrusted: it names a file to read, never where bytes
@@ -374,7 +331,7 @@ case "$operation" in
     extension=$(image_extension "$temporary") || exit 4
     confined "$images_root" "$base_name.$extension"
     refuse_huge_pictures "$temporary" "$extension"
-    refuse_compressed_text "$temporary" "$extension"
+    refuse_expansion "$temporary" "$extension"
     place_new "$temporary" "$images_root/$base_name.$extension"
     printf '%s' "$base_name.$extension"
     ;;
@@ -437,7 +394,7 @@ case "$operation" in
     # The path that matters most: this is a picture out of a board somebody
     # else made, and the only one that arrives without anybody choosing it.
     refuse_huge_pictures "$temporary" "$extension"
-    refuse_compressed_text "$temporary" "$extension"
+    refuse_expansion "$temporary" "$extension"
     confined "$images_root" "$base_name.$extension"
     place_new "$temporary" "$images_root/$base_name.$extension"
     printf '%s' "$base_name.$extension"
@@ -448,7 +405,10 @@ case "$operation" in
     # repeated references can retain repeated decodes. Header results are
     # cached only for this check, never the accounting. Foreign history is
     # discarded by the caller before building this list.
-    images_root=$1 total=0 total_bytes=0
+    # A picture made by the command line, in a process of its own, may hold
+    # several times as much: its second argument says how many.
+    images_root=$1 total=0 total_bytes=0 share=${2:-1}
+    [[ $share =~ ^[1-9]$ ]] || exit 2
     declare -A costs=() sizes=()
     while IFS= read -r name || [[ -n $name ]]; do
       plain_name "$name" && confined "$images_root" "$name" || exit 4
@@ -458,15 +418,16 @@ case "$operation" in
         (( sizes[$name] > 0 && sizes[$name] <= max_image_bytes )) || exit 5
         kind=$(image_extension "$images_root/$name") || exit 4
         dimensions=$(image_pixels "$images_root/$name" "$kind") || exit 10
-        read -r width height <<< "$dimensions"
+        read -r width height weight <<< "$dimensions"
+        [[ $weight != costly ]] || exit 14
         [[ $width =~ ^[0-9]+$ && $height =~ ^[0-9]+$ ]] || exit 10
         (( width > 0 && height > 0 && width <= max_image_side && height <= max_image_side )) || exit 7
-        costs[$name]=$((width * height))
+        costs[$name]=$((width * height * ${weight:-1}))
       fi
       total=$((total + costs[$name]))
-      (( total <= max_board_image_pixels )) || exit 7
+      (( total <= max_board_image_pixels * share )) || exit 7
       total_bytes=$((total_bytes + sizes[$name]))
-      (( total_bytes <= max_board_image_bytes )) || exit 12
+      (( total_bytes <= max_board_image_bytes * share )) || exit 12
     done
     ;;
   checkimages)

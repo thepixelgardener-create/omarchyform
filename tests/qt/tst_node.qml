@@ -61,6 +61,7 @@ TestCase {
     // plain on purpose, which would make every appearance check here pass for
     // the wrong reason. The culling itself is checked in its own test below.
     property bool culling: false
+    property DrawBudget drawing: DrawBudget {}
     property real zoom: 1
     property real camX: 0
     property real camY: 0
@@ -91,8 +92,17 @@ TestCase {
     function save() { saveCount++ }
     function scheduleSave() { saveCount++ }
     function flushSave() { flushCount++ }
+    function saveNow() { flushCount++ }
     property var pastedInto: null
     property int pasteAsks: 0
+    property string copiedOut: ""
+    property int caretAt: 0
+    property int resumeCaret: -1
+    function copyFrom(text, cutting) {
+      copiedOut = text
+      if (cutting) cutting.remove(cutting.selectionStart, cutting.selectionEnd)
+      return true
+    }
     function pasteInto(field) { pasteAsks++; pastedInto = field }
     function stopEditing() { editIndex = -1 }
     property string flashed: ""
@@ -703,7 +713,8 @@ TestCase {
     tryVerify(function () { return findChild(subject, "note-text") === null })
     ctl.camX = 0
     var shown = findChild(subject, "note-text")
-    compare(shown.text, Store.notePreview(text))
+    verify(shown.text !== "" && text.indexOf(shown.text) === 0 && shown.contentHeight > shown.height)
+    var preview = shown.text
     ctl.editIndex = 0
     var editor = findChild(subject, "note-editor")
     compare(editor.text, text)
@@ -722,8 +733,89 @@ TestCase {
     ctl.editIndex = -1
     tryVerify(function () { return findChild(subject, "note-text") === null })
     ctl.culling = false
-    compare(findChild(subject, "note-text").text, Store.notePreview(text), "export includes the preview")
+    compare(findChild(subject, "note-text").text, preview, "export includes the preview")
     compare(model.get(0).itext, text)
+  }
+
+  // Every item on screen counts towards what the pane draws, once, and past
+  // the budget they all draw less. Nothing is left counted when they go.
+  function test_drawingStaysWithinTheBudget() {
+    var full = findChild(subject, "note-text")
+    model.setProperty(0, "itext", "word ".repeat(2000))
+    var one = ctl.drawing.letters
+    verify(one > 0 && one <= Store.NOTE_PREVIEW_LIMIT, one)
+    model.setProperty(0, "itexture", "dots")
+    var strokes = ctl.drawing.strokes
+    verify(strokes > 50, strokes)
+    compare(ctl.drawing.strokeStep, 0)
+    var before = findChild(subject, "note-text").text.length
+    ctl.drawing.weigh(Store.STROKE_BUDGET * 3, Store.LETTER_BUDGET * 3)
+    verify(ctl.drawing.strokeStep > 0 && ctl.drawing.letterStep > 0, "at once")
+    var less = findChild(subject, "note-text").text.length
+    verify(less < before && less > 0, before + " to " + less)
+    ctl.drawing.weigh(-Store.STROKE_BUDGET * 3, -Store.LETTER_BUDGET * 3)
+    verify(ctl.drawing.strokeStep > 0, "more waits for the change to finish")
+    tryCompare(ctl.drawing, "strokeStep", 0)
+    compare(findChild(subject, "note-text").text.length, before)
+    // At the edge of the budget one note coming and going changes nothing.
+    var edge = Store.STROKE_BUDGET - ctl.drawing.strokes
+    ctl.drawing.weigh(edge + 100, 0)
+    var step = ctl.drawing.strokeStep
+    verify(step > 0)
+    ctl.drawing.weigh(-200, 0)
+    wait(0)
+    compare(ctl.drawing.strokeStep, step)
+    ctl.drawing.weigh(100 - edge, 0)
+    tryCompare(ctl.drawing, "strokeStep", 0)
+    ctl.culling = true
+    ctl.camX = -5000
+    compare([ctl.drawing.strokes, ctl.drawing.letters], [0, 0], "nothing is counted off screen")
+    ctl.camX = 0
+    ctl.culling = false
+    compare([ctl.drawing.strokes, ctl.drawing.letters], [strokes, one])
+    subject.kind = "dashed-line"
+    compare([ctl.drawing.letters, ctl.drawing.strokes], [0, Store.strokeCount("dashed-line", "dots", 180, 140, 2)])
+    subject.kind = "note"
+  }
+
+  // An editor that comes back after a reload has the caret where it was.
+  function test_caretComesBack() {
+    model.setProperty(0, "itext", "from the board")
+    ctl.resumeCaret = 4
+    ctl.editIndex = 0
+    compare(findChild(subject, "note-editor").cursorPosition, 4)
+    compare(ctl.caretAt, 4)
+    ctl.editIndex = -1
+    ctl.resumeCaret = 400
+    ctl.editIndex = 0
+    compare(findChild(subject, "note-editor").cursorPosition, 14, "or at the end of what is left")
+    ctl.editIndex = -1
+    ctl.resumeCaret = -1
+  }
+
+  // The editor gives a no-break space back as a space and a line separator as
+  // a new line. Opening a note and leaving it changes neither, typing does.
+  function test_openingANoteDoesNotRewriteIt() {
+    var text = "20\u00a0000\u2028two\ttabs"
+    model.setProperty(0, "itext", text)
+    mouseDoubleClickSequence(test, 140, 140, Qt.LeftButton)
+    compare(findChild(subject, "note-editor").text, "20 000\ntwo\ttabs")
+    keyClick(Qt.Key_Escape)
+    compare(model.get(0).itext, text)
+    mouseDoubleClickSequence(test, 140, 140, Qt.LeftButton)
+    keyClick(Qt.Key_A)
+    compare(model.get(0).itext, "20 000\ntwo\ttabsa")
+    keyClick(Qt.Key_Backspace)
+    compare(model.get(0).itext, "20 000\ntwo\ttabs", "back to what was handed over is still a change")
+    keyClick(Qt.Key_Escape)
+  }
+
+  function test_aLineOfTabsIsNotOpenedInTheEditor() {
+    model.setProperty(0, "itext", "\t".repeat(Store.MAX_PARAGRAPH_TABS + 1))
+    ctl.flashed = ""
+    mouseDoubleClickSequence(test, 140, 140, Qt.LeftButton)
+    compare(ctl.editIndex, -1)
+    compare(ctl.flashed, "Too many tabs on one line to edit here")
   }
 
   // A long stretch with no space in it is wrapped anywhere, by the note and by
@@ -860,7 +952,9 @@ TestCase {
     var drawn = findChild(subject, "note-text").text
     verify(typeof drawn === "string" && drawn.length > 0, row.tag + ": it rendered something")
 
-    compare(drawn, text.slice(0, Store.NOTE_PREVIEW_LIMIT))
+    compare(drawn, Store.notePreview(text, Store.previewLimit(180, 140, ctl.theme.fontSubtitle)))
+    if (drawn.length < text.length) verify(findChild(subject, "note-text").contentHeight > findChild(subject, "note-text").height,
+      row.tag + ": what is left out would not have shown")
     compare(findChild(subject, "note-text").textFormat, Text.PlainText)
     compare(model.get(0).itext, text, "rendering preserves stored content")
     // And the board is still working afterwards, which is the whole claim.

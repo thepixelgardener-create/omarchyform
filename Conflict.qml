@@ -24,7 +24,7 @@ Item {
 
   readonly property string question: decision.ctl.t("%1 changed on disk while you had it open.", decision.ctl.boardTitle)
   readonly property var choices: [
-    { name: decision.ctl.t("Keep the version from disk"), cost: decision.ctl.t("what is on screen is lost") },
+    { name: decision.ctl.t("Keep the version from disk"), cost: decision.ctl.t("what is on screen goes to Earlier versions") },
     { name: decision.ctl.t("Save my changes as a copy"), cost: decision.ctl.t("both versions survive") },
     { name: decision.ctl.t("Replace the version on disk"), cost: decision.ctl.t("the one it replaces goes to backups") }
   ]

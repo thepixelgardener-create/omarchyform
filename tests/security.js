@@ -221,9 +221,10 @@ for (const file of guards)
 // can carry id 2,147,483,646. slice(), join(), indexOf(), forEach() and
 // JSON.stringify() walk every hole up to the length: the history codec's
 // slice() of one held the shell for 25 seconds. Lookups by id, or by a
-// connector's end, are plain objects (docs/security-review.md, "Cost trace").
+// connector's end, are Store.numberMap()s (docs/security-review.md, "Cost
+// trace"). A plain object is no better in Qt: sixty chosen ids grow it to 16 GB.
 function idIndexedArrays(source) {
-  const arrays = new Set([...source.matchAll(/\b(\w+)\s*=\s*\[\]/g)].map(m => m[1]))
+  const arrays = new Set([...source.matchAll(/\b(\w+)\s*=\s*\(?(?:\[\]|\{\})/g)].map(m => m[1]))
   const found = []
   for (const m of source.matchAll(/\b(\w+)\[/g)) {
     if (!arrays.has(m[1])) continue
@@ -234,8 +235,8 @@ function idIndexedArrays(source) {
       at++
     }
     const index = source.slice(m.index + m[0].length, at - 1).trim()
-    if (/^\s*=(?!=)/.test(source.slice(at)) && /(?:^|\.)(?:i?id|lfrom|lto|from|to)$|Id$/.test(index))
-      found.push(`line ${source.slice(0, m.index).split('\n').length}: ${m[1]}[${index}] is an array written at an id; use an object`)
+    if (/^\s*=(?!=)/.test(source.slice(at)) && /(?:^|\.)(?:i?id|lfrom|lto|from|to|aon|bon)$|Id$|\bids\[/.test(index))
+      found.push(`line ${source.slice(0, m.index).split('\n').length}: ${m[1]}[${index}] is written at an id; use numberMap()`)
   }
   return found
 }
@@ -243,7 +244,9 @@ assert.ok(idIndexedArrays('  var rows = []\n  rows[r.id] = r').length, 'the hist
 assert.ok(idIndexedArrays('  var was = []\n  was[before.items[i].id] = before.items[i]').length, 'an id behind an index')
 assert.ok(idIndexedArrays('  var seen = []\n  seen[id] = true').length)
 assert.ok(idIndexedArrays('  var ends = []\n  ends[l.lto] = l').length, "a connector's end")
-assert.deepEqual(idIndexedArrays('  var map = {}\n  map[items.get(i).iid] = i'), [], 'an object is the lookup')
+assert.ok(idIndexedArrays('  var map = {}\n  map[items.get(i).iid] = i').length, 'nor is a plain object the lookup')
+assert.ok(idIndexedArrays('  var gone = ({})\n  gone[root.items.get(k).iid] = true').length)
+assert.deepEqual(idIndexedArrays('  var map = numberMap()\n  map[items.get(i).iid] = i'), [], 'numberMap is')
 assert.deepEqual(idIndexedArrays('  var rows = []\n  rows[i] = r\n  if (rows[r.id] === r) rows.push(r.id)'), [],
   'positions, reads and pushes are not lengths')
 // node walks the holes as well, so the command line is held to it too.
@@ -252,13 +255,13 @@ for (const file of [...fs.readdirSync(root).filter(f => /\.(qml|js)$/.test(f)), 
 
 // A picture that lands in images/ is loaded by Qt in the shell, so each way in
 // holds the bytes that land to their pixels and, for a PNG, to the compressed
-// text Qt would inflate, before placing them.
+// text Qt would inflate, and to what it costs to decode, before placing them.
 function unguardedLandings(script) {
   const errors = []
   for (const op of script.split(/\n  [a-z]+\)\n/).slice(1)) {
     const lands = op.indexOf('place_new "$temporary" "$images_root/')
     if (lands < 0) continue
-    for (const guard of ['refuse_huge_pictures "$temporary"', 'refuse_compressed_text "$temporary"'])
+    for (const guard of ['refuse_huge_pictures "$temporary"', 'refuse_expansion "$temporary"'])
       if (op.indexOf(guard) < 0 || op.indexOf(guard) > lands) errors.push(`${op.split('\n')[0].trim()}: ${guard.split(' ')[0]} before it lands`)
   }
   return errors
@@ -272,17 +275,17 @@ assert.equal((filesHelper.match(/place_new "\$temporary" "\$images_root\//g) || 
 // And one already in the folder, however it got there, is drawn only once
 // checkimages has found it fit: imagePath is the only file URL into the
 // folder, and it answers one only for a picture pictureState has cleared.
-const gate = '    return root.pictureState(name) === "" ? "file://" + root.imagesDir + "/" + name : ""'
+const gate = '    return root.pictureState(name) === "" ? Store.fileUrl(root.imagesDir + "/" + name) : ""'
 // The command line's picture is drawn in a process of its own, which has the
 // same gate over what the command line had checked before starting it.
-const renderGate = '      return holder.pictureState(name) === "" ? "file://" + render.job.imagesDir + "/" + name : ""'
+const renderGate = '      return holder.pictureState(name) === "" ? Store.fileUrl(render.job.imagesDir + "/" + name) : ""'
 function ungatedPictures(sources) {
   const errors = []
   for (const [file, source] of sources)
     source.split('\n').forEach((line, i) => {
       if (/^\s*\/\//.test(line) || (file === 'Omarchyform.qml' && line === gate)
           || (file === 'BoardRender.qml' && line === renderGate)) return
-      if (/(imagesDir|\/images\/)/.test(line) && /file:|resolvedUrl|Qt\.url|source\s*[:=]/.test(line))
+      if (/(imagesDir|\/images\/)/.test(line) && /file:|fileUrl|resolvedUrl|Qt\.url|source\s*[:=]/.test(line))
         errors.push(`${file}:${i + 1}: a picture URL that is not imagePath's, which waits for its check`)
     })
   return errors
@@ -301,7 +304,7 @@ assert.ok(fs.readFileSync(path.join(root, 'Omarchyform.qml'), 'utf8').includes('
   assert.match(scene, /function pictureState\(name\) \{\n\s*if \(!Store\.imageIsValid\(name\) \|\| render\.job === null\) return "missing"\n\s*var found = Object\.prototype\.hasOwnProperty\.call\(render\.job\.pictures, name\) \? render\.job\.pictures\[name\] : null\n\s*return typeof found === "string" \? found : "could not be checked"/,
     'which clears only what the command line was told is fit')
   const cli = fs.readFileSync(path.join(root, 'bin/omarchyform'), 'utf8')
-  assert.match(cli, /const pictures = checkedPictures\(rows, imagesDir\)/, 'and the command line asks checkimages before it starts the scene')
+  assert.match(cli, /const pictures = checkedPictures\(S\.cropRows\(rows, only\)\.draw, imagesDir\)/, 'and the command line asks checkimages before it starts the scene')
   assert.match(cli, /states\[name\] = Object\.prototype\.hasOwnProperty\.call\(answers, name\) \? answers\[name\]\.refused : "could not be checked"/,
     'an answer the helper did not give is not a picture to draw')
 }
@@ -350,7 +353,7 @@ const reviewedArguments = [
   'BoardLibrary.qml: "move", [library.boardsDir, e.path, library.trashDir, file, library.versionsOf(e.path), library.versionsInTrash(file), library.versionsDir]',
   'BoardLibrary.qml: "move", [library.trashDir, e.file, library.boardsDir, e.path, library.versionsInTrash(e.file), library.versionsOf(e.path), library.versionsDir]',
   'BoardSession.qml: "versions", [session.ctl.versionsPathFor(session.ctl.currentBoard), session.ctl.versionsDir]',
-  'BoardSession.qml: "restore", [session.ctl.boardPath, session.ctl.versionsPathFor(session.ctl.currentBoard), name, session.ctl.backupPathFor(session.ctl.currentBoard), session.ctl.lockPathFor(session.ctl.currentBoard), session.revision, session.ctl.boardsDir, session.ctl.backupsDir, session.ctl.versionsDir]',
+  'BoardSession.qml: "restore", [session.ctl.boardPath, session.ctl.versionsPathFor(session.ctl.currentBoard), name, session.ctl.backupPathFor(session.ctl.currentBoard), session.ctl.lockPathFor(session.ctl.currentBoard), broken ? "-" : session.revision, session.ctl.boardsDir, session.ctl.backupsDir, session.ctl.versionsDir]',
   'BoardPane.qml: "export", [root.dataDir + "/.image-export.png", path, root.dataDir]',
   'BoardSession.qml: "snapshot", [session.ctl.boardPath, session.ctl.lockPathFor(session.ctl.currentBoard), session.ctl.boardsDir]',
   'BoardSession.qml: "peek", [session.ctl.boardPath, session.ctl.boardsDir]',
@@ -358,15 +361,20 @@ const reviewedArguments = [
   'Omarchyform.qml: "checkimages", [root.imagesDir]',
   'Omarchyform.qml: "private", [root.dataDir, root.boardsDir, root.backupsDir, root.trashDir, root.imagesDir, root.locksDir, root.versionsDir]',
   'bin/omarchyform: "revision", [path.resolve(file)]',
-  'bin/omarchyform: "commit", [target, aside(target, "backup"), aside(target, "lock"), effectiveExpected, boardRoot, backupRoot, versions, versionsRoot, fresh ? "fresh" : "spaced"], text',
+  'bin/omarchyform: "commit", [target, aside(target, "backup"), aside(target, "lock"), effectiveExpected, boardRoot, backupRoot, versions, versionsRoot, keeping], text',
   'bin/omarchyform: "private", [LIBRARY, staging]',
   // The two programs a picture starts. Neither is handed a board's path or
   // name: the helper gets the pictures folder, with the names on stdin, and
   // the scene finds its staging folder in its environment.
   'bin/omarchyform: "bash", [PICTURE_HELPER, "checkimages", imagesDir]',
+  'bin/omarchyform: "bash", [PICTURE_HELPER, "imagebudget", imagesDir, "8"]',
   'bin/omarchyform: "qs", ["--no-color", "-p", SCENE]',
   'BoardLibrary.qml: ["find", "-H", library.boardsDir, "-mindepth", "1", "-regextype", "posix-extended", "-type", "d", "-regex", ".*/[.]omarchyform-(park|move)-[a-z0-9_]{8}", "-prune", "-o", "-printf", "%y\\\\t%P\\\\n"]',
-  'Omarchyform.qml: ["cp", "-n", root.legacyPath, root.boardsDir + "/board.json"]'
+  // Where text from the screen is kept; the text itself follows on stdin.
+  'BoardSession.qml: "keep", [session.ctl.versionsPathFor(session.ctl.currentBoard), session.ctl.versionsDir]',
+  'Omarchyform.qml: "keep", [root.versionsPathFor(root.keepQueue[0].board), root.versionsDir]',
+  'Omarchyform.qml: "adopt", [root.dataDir, root.boardsDir, root.backupsDir, root.versionsDir]',
+  'Omarchyform.qml: "state", [root.statePath]'
 ]
 const runtimeQml = fs.readdirSync(root).filter(f => f.endsWith('.qml'))
 const usedArguments = []
@@ -504,7 +512,7 @@ cat > "$SCREEN_DIR/clipboard"
   const copied = run(['clipcopy'], secret)
   success(copied)
   assert.equal(fs.readFileSync(path.join(dir, 'clipboard'),'utf8'),secret)
-  assert.equal(fs.readFileSync(path.join(dir, 'argc'),'utf8'),'0')
+  assert.equal(fs.readFileSync(path.join(dir, 'argc'),'utf8'),'2')
   for (const name of ['argv', 'env'])
     assert.ok(!fs.readFileSync(path.join(dir,name),'utf8').includes(secret), `private text absent from ${name}`)
   assert.equal(copied.stdout+copied.stderr, '')

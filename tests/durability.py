@@ -260,7 +260,9 @@ def failed_publication(action):
                 helper.run('move', list(map(str, restore)), io.BytesIO())
             assert old.read_bytes() == b'original' and (history / stamp).read_bytes() == b'earlier'
         else:
-            assert Path(reply.getvalue()) == new and old.read_bytes() == b'original'
+            assert Path(reply.getvalue()) == new
+            # An export's staged file is a copy of a board still in the library.
+            assert not old.exists() if action == 'export' else old.read_bytes() == b'original'
             if action in ('commit', 'publish'):
                 assert not history.exists(), 'a new board inherited a previous board’s history'
 

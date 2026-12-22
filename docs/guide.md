@@ -533,12 +533,13 @@ alone for a while therefore keeps it as you left it. They live in
 a board that is renamed, moved, deleted or put back; destroying a board in the
 trash destroys them with it. Whatever is on screen and not yet written is
 written first, and a board with a failed save or two versions waiting for a
-choice has to be settled before it can be taken back. A read-only board lists
-its versions and cannot go back to one.
+choice has to be settled before it can be taken back. A board that opens
+read-only because its file is damaged can be taken back to one too.
 
 If Omarchyform cannot keep the current board as an earlier version, it stops
 the restore. The same applies to **Replace the version on disk** for files
-up to 32 MiB. Larger files cannot be backed up. Ordinary saves can still
+up to 32 MiB. A larger file is moved to the backups folder instead, and the
+notice says where. Ordinary saves can still
 succeed when the earlier versions folder is unavailable.
 
 This is not the timeline 0.4.7 to 0.4.10 had: nothing is recorded inside the

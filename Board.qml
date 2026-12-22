@@ -168,7 +168,7 @@ FocusScope {
     }
     board.staleRows = {}
     if (rebuild) {
-      var index = {}, rows = copying ? [] : null
+      var index = Store.numberMap(), rows = copying ? [] : null
       for (var i = 0; i < items.count; i++) {
         var it = items.get(i)
         if (copying) {
@@ -297,7 +297,14 @@ FocusScope {
       if (typeof board.focusKeys === "function" && board.ctl && board.ctl.active) board.focusKeys()
     })
   }
-  Component.onDestruction: if (board.ctl.activeBoard === board) board.ctl.activeBoard = null
+  Component.onDestruction: {
+    // The renderer goes with this surface, and nobody else can end its export.
+    if (picture.area !== null) {
+      board.ctl.imageBusy = false
+      board.ctl.report(board.ctl.t("Could not render PNG"), "png")
+    }
+    if (board.ctl.activeBoard === board) board.ctl.activeBoard = null
+  }
 
   Rectangle {
     anchors.fill: parent
@@ -842,6 +849,8 @@ FocusScope {
         return
       }
       if (event.key === Qt.Key_Control) { keys.ctrlHeld = true; return }
+      if (event.key !== Qt.Key_Escape && (event.modifiers & (Qt.ControlModifier | Qt.MetaModifier)) === 0
+          && board.ctl.strayKey()) { event.accepted = true; return }
       // A key without ctrl means it was let go of where this could not see.
       if ((event.modifiers & Qt.ControlModifier) === 0) keys.ctrlHeld = false
       if (board.ctl.pointerEdit) {
@@ -880,6 +889,8 @@ FocusScope {
       // takes the keyboard while it is up, but closing it decides nothing.
       if (board.ctl.conflictVisible) {
         var cd = keys.direction(event.key, event.text)
+        // A key still held from before the question came up answers nothing.
+        if (event.isAutoRepeat && !cd) { event.accepted = true; return }
         if (event.key === Qt.Key_Escape) board.ctl.endConflictChoice()
         else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) board.ctl.runConflictChoice()
         else if (event.text === "1") { board.ctl.conflictIndex = 0; board.ctl.runConflictChoice() }
@@ -948,7 +959,7 @@ FocusScope {
         else if (event.key === Qt.Key_R) board.ctl.redo()
         else if (event.key === Qt.Key_Z) shift ? board.ctl.redo() : board.ctl.undo()
         else if (event.key === Qt.Key_S && shift) board.ctl.exportBoard()
-        else if (event.key === Qt.Key_S) board.ctl.flushSave()
+        else if (event.key === Qt.Key_S) board.ctl.saveNow()
         else if (event.key === Qt.Key_N) board.ctl.newBoard()
         else if (event.key === Qt.Key_C) board.ctl.copySelection()
         else if (event.key === Qt.Key_D) board.ctl.duplicateTargets()

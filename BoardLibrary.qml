@@ -190,7 +190,12 @@ Item {
     library.closed()
   }
 
-  function rescan() { scanProc.running = true }
+  // Asked for during a listing, it is listed again: the one under way may
+  // have passed the place that changed.
+  function rescan() {
+    if (scanProc.running) scanProc.again = true
+    else scanProc.running = true
+  }
 
   function clamp() {
     var n = library.rows.length
@@ -234,8 +239,13 @@ Item {
     for (var i = 0; i < rows.length; i++) if (rows[i].path === leaving) library.index = i
   }
 
+  // What a rename is of is settled as it is asked: the listing can change, or
+  // another board open, while the name is being typed.
+  property var promptEntry: null
   function ask(action, label, initial) {
     library.action = action
+    library.promptEntry = action === "rename-current" ? {path: library.currentBoard, dir: false}
+      : action === "rename" ? library.current() : null
     library.promptLabel = label
     library.input = initial || ""
   }
@@ -247,7 +257,9 @@ Item {
   }
 
   function commitPrompt() {
-    if (!library.ready()) return
+    // None of these touches the trash, so a trash index that cannot be read
+    // or written stops none of them.
+    if (library.busy) { library.message = library.t("finishing the previous operation…"); return }
     var name = library.input.trim()
     var action = library.action
     library.promptLabel = ""
@@ -272,7 +284,7 @@ Item {
         library.message = library.t("finish saving before renaming; try again")
         return
       }
-      var e = action === "rename-current" ? {path: library.currentBoard, dir: false} : library.current()
+      var e = library.promptEntry
       if (!e) return
       if (name === Store.displayName(e)) { library.hide(); return }
       var target = Store.uniquePath(library.entries, Store.parentOf(e.path), name, e.dir)
@@ -363,6 +375,8 @@ Item {
     else if (code === 7) message = library.t("move stopped — the original changed during the copy")
     else if (code === 9 && path) message = library.t("move failed — recover the original from %1", path)
     else if (code === 12) message = library.t("Disk sync failed after a change. Check %1 before closing.", path)
+    else if (code === 13) message = library.t("another disk or folder is mounted in there — nothing was changed")
+    else if (code === 5) message = library.t("too much to copy to another disk — nothing was changed")
     if ((code === 0 || code === 9 || code === 12) && path) library.recoveryMessage = message
     else if (library.showing) library.message = message
     if (!library.showing) library.notice(message)
@@ -450,7 +464,8 @@ Item {
       var e = library.current()
       if (e) library.ask("rename", library.t("rename to:"), Store.displayName(e))
     }
-    else if (text === "x") library.deleteCurrent()
+    // Held down, x would answer its own "press again".
+    else if (text === "x") { if (!event.isAutoRepeat) library.deleteCurrent() }
     else if (text === "t") library.toggleTrash()
     else if (text === "g") { library.index = 0 }
     else if (text === "G") { library.index = library.rows.length - 1; library.clamp() }
@@ -479,6 +494,8 @@ Item {
 
   BoardProcess {
     id: scanProc
+    property bool again: false
+    onExited: if (scanProc.again) { scanProc.again = false; library.rescan() }
     // Follow only the library root. Do not descend into parked originals
     // or partial copies, even when they contain whole trees of boards.
     command: ["find", "-H", library.boardsDir, "-mindepth", "1", "-regextype", "posix-extended", "-type", "d", "-regex", ".*/[.]omarchyform-(park|move)-[a-z0-9_]{8}", "-prune", "-o", "-printf", "%y\\t%P\\n"]
@@ -486,6 +503,8 @@ Item {
       waitForEnd: true
       onStreamFinished: {
         library.entries = Store.parseListing(text)
+        if (library.entries.length >= Store.MAX_LISTED)
+          library.message = library.t("Only the first %1 boards and folders are listed", Store.thousands(Store.MAX_LISTED))
         library.clamp()
       }
     }
@@ -567,6 +586,7 @@ Item {
         library.recoveryMessage = library.t("deletion stopped — check the recovery files at %1", purgeRecovery.text)
         if (!library.showing) library.notice(library.recoveryMessage)
       }
+      else if (code === 13) library.message = library.t("another disk or folder is mounted in there — nothing was changed")
       else library.message = library.t("could not remove that trash entry")
       purgeProc.entry = null
     }

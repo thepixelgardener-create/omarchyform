@@ -40,7 +40,7 @@ Item {
   // connector can be wider than both items. A pinned background kept as
   // scenery in a crop must not bring a caption from outside the selection.
   function layoutConnectors(frame, bounds) {
-    var lines = [], rows = [], byId = {}, inFrame = {}
+    var lines = [], rows = [], byId = Store.numberMap(), inFrame = Store.numberMap()
     for (let k = 0; k < frame.length; k++) inFrame[frame[k].id] = true
     for (let m = 0; m < nodes.count; m++) {
       const it = nodes.get(m)
@@ -164,6 +164,7 @@ Item {
     // An export has no viewport to fall outside of, so nothing is culled and
     // the camera it would be culled against is never read.
     property bool culling: false
+    readonly property DrawBudget drawing: DrawBudget { share: 4 }
     property real zoom: 1
     property real camX: 0
     property real camY: 0
@@ -179,6 +180,7 @@ Item {
     // a binding does reach for it, which is why the contract check counts
     // them rather than trusting that they stay unreachable.
     function flushSave() {}
+    function saveNow() {}
     function save() {}
     function scheduleSave() {}
     function pushUndo() {}
@@ -186,6 +188,9 @@ Item {
     function beginPointerEdit() {}
     function finishPointerEdit(cancel) {}
     function pasteInto(field) {}
+    property int caretAt: 0
+    readonly property int resumeCaret: -1
+    function copyFrom(text, cutting) { return false }
     function stopEditing() {}
     function flash(text) {}
     function newBoard() {}

@@ -81,6 +81,8 @@ try {
   fs.writeFileSync(staged,'export')
   assert.notEqual(run('export',staged,path.join(boards,'a.json'),boards).status,0)
   assert.equal(fs.readFileSync(path.join(boards,'a.json'),'utf8'),'new')
+  assert.equal(fs.existsSync(staged),false,'a refused export leaves no copy of the board behind')
+  fs.writeFileSync(staged,'export')
   assert.equal(run('export',staged,path.join(outside,'copy.json'),boards).status,0)
   assert.equal(fs.readFileSync(path.join(outside,'copy.json'),'utf8'),'export')
 
@@ -149,8 +151,8 @@ try {
     {encoding:'utf8',input,env:{...process.env,PATH:stubs+':'+process.env.PATH,COPY_LOG:copyLog}})
   for (const text of ['two\nlines\n\n', '--help', '秘密 🔒 \"quoted\" $HOME', 'x'.repeat(262144), '']) {
     assert.equal(copyText(text).status,0)
-    assert.equal(fs.readFileSync(copyLog,'utf8'),'\n'+text,
-      'wl-copy receives no arguments and exact text on stdin')
+    assert.equal(fs.readFileSync(copyLog,'utf8'),'--type text/plain\n'+text,
+      'wl-copy is told it is plain text, and gets the exact text on stdin')
   }
   assert.equal(copy('clipcopy','legacy argument').status,2,'the argv interface is refused')
 
@@ -466,6 +468,12 @@ try {
     assert.equal(budget(['budget-a.png', 'budget-a.png', 'budget-a.png']).status, 7, 'one file reused')
     assert.equal(budget(['budget-a.png', 'budget-b.png', 'one-pixel.png']).status, 7, 'one pixel over')
     assert.equal(budget(['budget-a.png', 'budget-b.png']).status, 0, 'exactly 40 MP')
+    // The command line draws in a process of its own and may ask for more.
+    const shared = (share, count) => spawnSync('bash', [path.join(__dirname, '../BoardFiles.sh'), 'imagebudget', images, share],
+      { input: 'budget-a.png\n'.repeat(count) }).status
+    assert.equal(shared('8', 16), 0)
+    assert.equal(shared('8', 17), 7)
+    for (const odd of ['0', '10', 'a[$(id)]', '-1']) assert.equal(shared(odd, 1), 2, odd)
     assert.equal(budget(['budget-a.png', 'budget-a.png']).status, 0, 'same boundary with duplicates')
     assert.equal(budget(['one-pixel.png']).status, 0, 'budget resets for the next import')
     assert.equal(budget([]).status, 0, 'no images')
@@ -559,6 +567,80 @@ try {
       assert.equal(fs.existsSync(path.join(images,name)),status===0,`${how}: ${what} ${status===0?'lands':'does not land'}`)
     }
   })
+
+  // What decoding costs in time, which bytes, pixels and text say nothing
+  // about. Qt decodes the whole shell's asynchronous pictures on one thread, so
+  // one of these holds up every icon and wallpaper: at these sizes for 22, 14
+  // and 1.3 seconds, and at 32 MB for most of an hour. Each has a control that
+  // differs only in how much it asks for.
+  const jpegScans=scans=>{
+    const segment=(marker,...bytes)=>Buffer.concat([Buffer.from([0xff,marker,(bytes.length+2)>>8,(bytes.length+2)&255]),Buffer.from(bytes)])
+    // One grey component, 20000x2000: 625,000 blocks. A code of "0" is no
+    // change to the first scan, and a run of up to 32,767 empty blocks after it.
+    const blocks=2500*250, runs=[]
+    for (let left=blocks;left>0;left-=32767) runs.push('0'+(Math.max(16384,Math.min(left,32767))-16384).toString(2).padStart(14,'0'))
+    const packed=runs.join('').padEnd(Math.ceil(runs.length*15/8)*8,'1').match(/.{8}/g).flatMap(b=>b==='11111111'?[255,0]:[parseInt(b,2)])
+    const scan=Buffer.concat([segment(0xda,1,1,0,1,63,0),Buffer.from(packed)])
+    return Buffer.concat([Buffer.from([0xff,0xd8]),segment(0xdb,0,...Array(64).fill(1)),
+      segment(0xc2,8,2000>>8,2000&255,20000>>8,20000&255,1,1,0x11,0),
+      segment(0xc4,0,1,...Array(15).fill(0),0),segment(0xc4,0x10,1,...Array(15).fill(0),0xe0),
+      segment(0xda,1,1,0,0,0,0),Buffer.alloc(Math.ceil(blocks/8)),...Array(scans-1).fill(scan),Buffer.from([0xff,0xd9])])
+  }
+  const gifCodes=repeats=>{
+    let held=0,bits=0,size=3,next=6
+    const bytes=[], put=(code,width)=>{held|=code<<bits;bits+=width;while(bits>=8){bytes.push(held&255);held>>>=8;bits-=8}}
+    put(4,3); put(0,3)
+    for (;next<4096;) { put(next++,size); if (next===1<<size&&size<12) size++ }
+    for (let i=0;i<repeats;i++) put(4095,12)
+    put(5,12); put(0,8)
+    const parts=[Buffer.from('GIF89a'),Buffer.from([64,0,64,0,0x91,0,0,...Array(12).fill(0),0x2c,0,0,0,0,64,0,64,0,0,2])]
+    for (let i=0;i<bytes.length;i+=255) { const part=bytes.slice(i,i+255); parts.push(Buffer.from([part.length,...part])) }
+    return Buffer.concat([...parts,Buffer.from([0,0x3b])])
+  }
+  const costCases=[
+    ['a JPEG of 65 scans',jpegScans(65),'jpg','image/jpeg',14],
+    ['a JPEG of 64 scans',jpegScans(64),'jpg','image/jpeg',0],
+    ['a JPEG of 4,000 scans',jpegScans(4000),'jpg','image/jpeg',14],
+    ['a GIF whose codes stand for 290 million pixels',gifCodes(70000),'gif','image/gif',14],
+    ['a GIF whose codes stand for 16 million',gifCodes(2000),'gif','image/gif',0],
+    ['a GIF of nothing but clear codes',Buffer.concat([Buffer.from('GIF89a'),Buffer.from([64,0,64,0,0x91,0,0,...Array(12).fill(0),0x2c,0,0,0,0,64,0,64,0,0,2]),
+      ...Array(8000).fill(Buffer.concat([Buffer.from([255]),Buffer.alloc(255,Buffer.from([0x24,0x49,0x92]))])),Buffer.from([0,0x3b])]),'gif','image/gif',14],
+    ['a JPEG of fill bytes',Buffer.concat([Buffer.from([0xff,0xd8]),Buffer.alloc(4000000,0xff),jpegScans(1).subarray(2)]),'jpg','image/jpeg',0],
+    ['a JPEG that is fill bytes to the end',Buffer.concat([jpegScans(1).subarray(0,-2),Buffer.alloc(4000000,0xff)]),'jpg','image/jpeg',0],
+    ['a PNG with 64 MB after its last row',pngWith({pixels:Buffer.concat([twoByTwo,Buffer.alloc(1<<26)])}),'png','image/png',14],
+    ['a PNG with a little after its last row',pngWith({pixels:Buffer.concat([twoByTwo,Buffer.alloc(1000)])}),'png','image/png',0]
+  ]
+  costCases.forEach(([what,bytes,ext,mime,status],i)=>{
+    const file=path.join(source,`cost-${i}.${ext}`)
+    fs.writeFileSync(file,bytes)
+    for (const [how,attempt] of [['drop',()=>drop(`cost-${i}-drop`,`cost-${i}.${ext}`)],
+        ['paste',()=>paste(mime,'',images,`cost-${i}-paste`,file)],
+        ['shared',()=>unbundle(`cost-${i}-shared`,bytes.toString('base64'))]]) {
+      const started=Date.now(), result=attempt()
+      assert.equal(result.status,status,`${how}: ${what}`)
+      assert.ok(Date.now()-started<5000,`${how}: ${what} is answered at once`)
+      assert.equal(fs.existsSync(path.join(images,`cost-${i}-${how}.${ext}`)),status===0,`${how}: ${what}`)
+    }
+  })
+  // And one already in the folder, which no landing route saw.
+  fs.copyFileSync(path.join(source,'cost-2.jpg'),path.join(images,'synced.jpg'))
+  assert.match(spawnSync('bash',[path.join(__dirname,'../BoardFiles.sh'),'checkimages',images],{input:'synced.jpg\t\n',encoding:'utf8'}).stdout,/^synced\.jpg\t14\t/)
+  fs.unlinkSync(path.join(images,'synced.jpg'))
+
+  // Sixteen bits a channel is eight bytes a pixel in Qt, so it costs double.
+  {
+    const deep=(width,height,depth)=>{
+      const ihdr=Buffer.alloc(13); ihdr.writeUInt32BE(width,0); ihdr.writeUInt32BE(height,4); ihdr[8]=depth; ihdr[9]=6
+      return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),pngChunk('IHDR',ihdr),pngChunk('IEND',Buffer.alloc(0))])
+    }
+    for (const [width,height,depth,status] of [[8000,5000,8,0],[8000,2500,16,0],[8000,2501,16,7],[8000,5000,16,7]]) {
+      const name=`deep-${width}-${height}-${depth}`
+      assert.equal(unbundle(name,deep(width,height,depth).toString('base64')).status,status,name)
+    }
+    const shares=(...names)=>spawnSync('bash',[path.join(__dirname,'../BoardFiles.sh'),'imagebudget',images],{input:names.join('\n')+'\n'}).status
+    assert.equal(shares('deep-8000-2500-16.png'),0)
+    assert.equal(shares('deep-8000-2500-16.png','deep-8000-2500-16.png'),7,'two that fill the budget between them twice over')
+  }
 
   assert.deepEqual(fs.readdirSync(images).filter(f=>f.startsWith('.')),[],'no temporaries left behind')
 

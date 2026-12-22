@@ -29,7 +29,10 @@ Item {
     if (!pending) return
     pending = false
     running = false
-    exited(code, status)
+    // Ended by a signal: the code is the signal's number, and 9 or 11 would
+    // be read as one of the helper's own answers. What it had done by then is
+    // not known.
+    exited(status !== 0 ? 128 + code : code, status)
   }
   onRunningChanged: {
     if (!ready) return

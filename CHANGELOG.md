@@ -5,8 +5,53 @@ since older boards are migrated on load rather than rejected.
 
 ## Unreleased
 
+### Security
+
+- A board file of under a kilobyte could end the shell, and again each time it
+  started, by its choice of item ids or field names. Such files now open or are
+  refused at once. So are files of very many different names or empty objects,
+  and pictures built to take minutes to decode.
+- Deleting for good no longer goes into a disk or folder mounted inside the
+  trash entry. It is refused before anything is deleted. Nothing else deletes
+  folders now, and startup leaves the permissions of mounted folders alone.
+- Thousands of dotted textures, long dashed lines or full notes on one spot no
+  longer take gigabytes. Past a budget a pane draws less detail until you zoom in.
+- No-break spaces, line separators and long rows of tabs no longer freeze a
+  note being typed in.
+- Copied text is offered as plain text, never as HTML guessed from its contents.
+- The command line no longer reads devices or endless files, and `render` refuses
+  pictures that together would take gigabytes to draw.
+- The keybinding loader in the install guide ran files from every plugin
+  folder, enabled or not. It now loads only this plugin's; replace yours if you
+  copied it.
+
 ### Fixed
 
+- Edits not yet saved when the shell reloads its plugins are kept, as an earlier
+  version of the board, and the board says so at the next start.
+- **Keep the version from disk** first files what is on screen under Earlier
+  versions. The conflict panel opens on saving a copy, and a held key does not
+  answer it.
+- A board whose file disappears is no longer called saved. `ctrl+s` writes it
+  again, and leaving it keeps the text. Looking at a missing board does not
+  create an empty file.
+- When a board reloads while you type, typing goes on in the same note instead of
+  turning into commands.
+- Versions under a reused board name are moved to `versions/replaced/`, not
+  deleted. Going back works on a damaged board. An oversized file that is
+  replaced is moved to backups. An empty file or an unchanged write no longer
+  pushes out the last good backup.
+- Boards with long names outside ASCII can be saved. A backslash in a file name
+  no longer locks the library.
+- An export interrupted by closing the board no longer blocks the next. A full
+  disk no longer replaces a good picture with half of one, and failed exports
+  leave no copies behind.
+- Settings in a `state.json` that is a link are read as before, and a settings
+  file that cannot be read is left alone.
+- Opening a note no longer rewrites its no-break spaces and line separators.
+- The desktop installer leaves an older file alone if you edited it.
+- `omarchyform`: every write to a library board keeps the version it replaced;
+  `setText` needs its text, and an item is named by its id only.
 - Board saves and restores now wait for storage to confirm the new data,
   backup and directory changes. A late sync error reports where to look
   and preserves recovery files. If the writer stops halfway through a

@@ -59,8 +59,30 @@ forty for a board and no more than 64 MB, the oldest making way.
 **Earlier versions…** in the command list puts one back; the
 [guide](guide.md#earlier-versions) has the rest. A board's versions move with
 it when it is renamed, moved or deleted from the board browser; moved by hand,
-they stay behind under the old name, and a new board made under that name
-starts without them.
+they stay behind under the old name. A new board made under that name starts
+without them: they are moved to `versions/replaced/`, in a folder named after
+the time and the board, and nothing removes them from there but you. Versions
+less than a minute apart, as when a script writes a board many times, are
+thinned out before the oldest is dropped.
+
+**If the shell goes down with unsaved edits.** Omarchy reloads its plugins
+without warning when any of them changes. What was on screen and not yet in
+its file is written to `backups/unsaved-*.txt`, and the next start files it as
+an earlier version of its board and says so. The same goes for a board whose
+file disappears while it is open: the header stops saying it is saved,
+`ctrl+s` writes it again, and leaving it files the text in Earlier versions.
+A shell that is killed outright, or a machine that loses power, leaves only
+what had been saved.
+
+**Folders mounted inside your boards.** Deleting for good never goes into
+another disk or a folder mounted inside the one being deleted. The trash entry
+and everything in it stay, and the browser says why. Unmount it first.
+A move to another disk is refused, before anything moves, if it is more than
+there is room for, more than 2 GiB or more than 20,000 files.
+
+**The board from before there were folders.** An old `board.json` directly in
+`~/.local/share/omarchyform/` is taken into `boards/` once, unless there is one
+of that name, and the old file goes to `backups/board.json.first`.
 
 **After an interrupted save.** If the application reports a disk sync error,
 keep it open. A file can be visible even when the drive could not confirm
@@ -210,9 +232,9 @@ red, and
 
 | | |
 |-|-|
-| Keep the version from disk | what is on screen is lost |
+| Keep the version from disk | what is on screen goes to Earlier versions |
 | Save my changes as a copy | both versions survive, the copy under a name of its own |
-| Replace the version on disk | the old file goes to backups and Earlier versions unless larger than 32 MiB |
+| Replace the version on disk | the old file goes to backups and Earlier versions; a file larger than 32 MiB is moved to backups whole |
 
 Nothing else resolves it. Leaving the board, closing it, renaming it and the
 autosave timer all leave both versions where they are, and switching boards
@@ -223,8 +245,11 @@ The CLI is told the same way. An `apply` whose board changed between being read
 and being written answers `{"ok": false, "error": "… changed since it was read"}`
 and exits 1, leaving the other writer's board alone; `--force` is the explicit
 overwrite. For a board larger than 32 MiB, use `apply --out` with a new
-name to keep the original. Overwriting such a file requires `--force` and
-leaves no backup or earlier version of the oversized file.
+name to keep the original. Overwriting such a file requires `--force`, moves
+the oversized file to the backups folder and answers with `replacedKeptAt`.
+Every write to a board in the library keeps the version it replaced, and an
+`apply` that changes nothing writes nothing (`unchanged`). Boards and operations
+are read up to 256 MB, and only from a plain file, a pipe or `-`.
 
 `render` draws a board to a PNG without the board being open:
 
@@ -241,7 +266,9 @@ with 32 pixels around them, at most 4096 on a side, in one of the three export
 palettes; the desktop theme's own colours need the shell, so `ctrl+e` is still
 the way to those. Pictures on the board are checked before they are opened, as
 the board checks them, and one that is missing or refused is drawn as a
-missing picture and named in `picturesLeftOut` with the reason. It will not
+missing picture and named in `picturesLeftOut` with the reason. The ones that
+were drawn are in `picturesDrawn`: a board from someone else can name a picture
+of yours, so look before sending the result on. It will not
 write over a file that exists without `--force`.
 
 `skills/omarchyform/SKILL.md` ships alongside it, so a coding agent asked to

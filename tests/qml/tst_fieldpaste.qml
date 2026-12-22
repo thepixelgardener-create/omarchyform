@@ -39,6 +39,7 @@ ShellRoot {
     function tn(one, other, count, a, b) { return Store.translatedCount(null, "en", one, other, count, [a, b]) }
     function tv(text) { return text }
     function pasteText(text) { notesMade++ }
+    function flash(message, title) {}
     function fileCommand(action, args) { return ["bash", test.dir + "/BoardFiles.sh", action].concat(args) }
   }
   Pane { id: asker }
@@ -177,6 +178,24 @@ ShellRoot {
         test.check(note.text === "same", "a clipboard with no text changes nothing")
         test.check(asker.reports.join() === "paste: Clipboard has no available text", "and says so: " + asker.reports)
       } },
+    // Cut, and pasted before the clipboard has it: what was cut comes back,
+    // not what was there before.
+    { mode: "text", text: "old",
+      act: function () {
+        note.text = "cut me"
+        note.select(0, 3)
+        test.check(exchange.copyFrom(asker, "cut", note), "the text is on its way")
+        test.check(note.text === "cut me", "and still in the note")
+        return exchange.pasteInto(asker, note)
+      },
+      then: function () { test.check(note.text === "cut me", "pasted what was cut: " + note.text) } },
+    { mode: "failcopy",
+      act: function () {
+        note.text = "cut me"
+        note.select(0, 3)
+        return exchange.copyFrom(asker, "cut", note) && exchange.pasteInto(asker, note)
+      },
+      then: function () { test.check(note.text === "cut me", "a clipboard that takes nothing leaves the text: " + note.text) } },
     { mode: "text", text: "never asked",
       act: function () {
         note.readOnly = true

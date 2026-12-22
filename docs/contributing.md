@@ -105,8 +105,9 @@ the CLI to create boards and is not a contribution guide.
   A paste onto the board, like a drop, lands only while its pane `stillShows`
   the board and document it was asked on.
 - Every picture that lands in `images/` goes through `BoardFiles.sh`, which
-  holds it to its bytes, its pixels (`refuse_huge_pictures`) and, for a PNG,
-  compressed text and colour profiles (`refuse_compressed_text`). A new way in
+  holds it to its bytes, its pixels (`refuse_huge_pictures`) and what
+  decoding it expands to (`refuse_expansion`: compressed text and colour
+  profiles, and image data that keeps the decoder busy). A new way in
   calls all three on the bytes that land. A header that does not say the
   picture's size is refused with 10, as `imagebudget` refuses it: a size that
   cannot be read is never taken as fine.

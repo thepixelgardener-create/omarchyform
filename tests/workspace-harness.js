@@ -80,6 +80,7 @@ function makeDocument(workspace, board, Store) {
     } }
   // The two helper processes behind a board's earlier versions. A test
   // answers one by calling its onExited the way the QML's handler does.
+  const screenKeep = { running: false, board: '', contents: '', command: null }
   const versionList = { running: false, again: false, board: '', command: null }
   const versionSwap = { running: false, board: '', label: '', command: null }
   Object.defineProperty(session, 'versionsLoading', { get: () => versionList.running })
@@ -96,7 +97,7 @@ function makeDocument(workspace, board, Store) {
   Object.defineProperty(doc, 'boardPath', { get: () => '/boards/' + doc.currentBoard })
   Object.defineProperty(doc, 'boardTitle', { get: () => Store.displayName({ path: doc.currentBoard, dir: false }) })
   forward(doc, () => workspace, ['autosaveMs', 'stateReady', 'boardsDir', 'backupsDir', 'versionsDir', 'library'])
-  forward(doc, () => session, ['versions', 'versionsLoading'])
+  forward(doc, () => session, ['versions', 'versionsLoading', 'diskLost', 'absent'])
   // Keep the real requestDisk, including the snapshot it takes before the
   // read. Only the helper's reply is supplied by the test.
   const diskRead = {
@@ -110,10 +111,10 @@ function makeDocument(workspace, board, Store) {
   const diskPeekBytes = { text: '' }
   let forcedDiskReading = false
   Object.defineProperty(session, 'diskReading', {
-    get: () => forcedDiskReading || versionSwap.running || diskRead.running || (diskPeek.running && diskPeek.stale) || diskPeek.againStale !== '',
+    get: () => forcedDiskReading || screenKeep.running || versionSwap.running || diskRead.running || (diskPeek.running && diskPeek.stale) || diskPeek.againStale !== '',
     set: value => { forcedDiskReading = value === true }
   })
-  const context = vm.createContext({ doc, session, persistence, Store, versionList, versionSwap,
+  const context = vm.createContext({ doc, session, persistence, Store, versionList, versionSwap, screenKeep,
     diskRead, diskPeek, diskPeekBytes,
     itemModel: items, linkModel: links, Date, Qt: { callLater(f) { f() } },
     saveTimer: { running: false, stop() {}, restart() {} },
@@ -164,6 +165,13 @@ function makeDocument(workspace, board, Store) {
   }
   let revisions = 0
   return { doc, session, persistence, items, links, writes, versionList, versionSwap,
+    // The helper filing what is on screen with the earlier versions, or not.
+    keep(code) {
+      assert.equal(screenKeep.running, true, 'the screen is being kept')
+      assert.deepEqual(Array.from(screenKeep.command).slice(2), ['keep', '/versions/v1/' + doc.currentBoard, '/versions'])
+      screenKeep.running = false
+      session.keptScreen(screenKeep.board, screenKeep.contents, code)
+    },
     complete() {
       const write = writes[writes.length - 1]
       persistence.busy = false
@@ -188,7 +196,7 @@ function makePane(workspace, exchange, Store) {
     menuVisible: false, zoomMenuVisible: false, menuIndex: 0, helpVisible: false,
     paletteVisible: false, paletteQuery: '', paletteIndex: 0, paletteRows: 9, paletteGroup: '',
     conflictVisible: false, conflictIndex: 0, paletteScope: 'all', imageBusy: false,
-    statusText: '', failureText: '', failureKind: '', pendingFirstNote: '', pointerEdit: null, docSerial: 0,
+    statusText: '', failureText: '', failureKind: '', pendingFirstNote: '', pointerEdit: null, docSerial: 0, resumeId: -1, caretAt: 0, resumeCaret: -1, strayUntil: 0, strayMs: 700,
     worldStep: 40, minItemSize: 60, viewW: 1000, viewH: 700 }
   const empty = new FakeModel()
   // What the header says the board is: a binding in the QML, term for term.
@@ -275,11 +283,11 @@ function controller() {
   // One copy of BoardStore for everything, so a test that changes a table in
   // it changes it for every object reading it, as the one import does in QML.
   const Store = loadStore()
-  const workspace = { opened: true, stateReady: true, storageReady: true, storageNotice: '', startupError: '', windowMode: true, autosaveMs: 700, step: 40,
+  const workspace = { opened: true, stateReady: true, storageReady: true, storageNotice: '', adoptedNotice: '', startupError: '', windowMode: true, autosaveMs: 700, step: 40,
     showGrid: true, canvasPattern: 'Dots', canvasBackgroundChosen: false, canvasColour: 'Theme', startWindowed: true,
     boardsDir: '/boards', backupsDir: '/backups', versionsDir: '/versions', dataDir: '/data', imagesDir: '/data/images',
     locksDir: '/data/locks', helperScript: '/BoardFiles.sh', launchNewBoard: false, launchOpenPath: '',
-    copyingFor: null, documents: [], panes: [], layout: 'single', splitRatio: 0.5, pendingLeave: null,
+    keepQueue: [], rescues: 0, copyingFor: null, documents: [], panes: [], layout: 'single', splitRatio: 0.5, pendingLeave: null,
     // The picture checks' properties, as Omarchyform.qml declares them.
     pictures: {}, pictureQueue: { names: [], revisions: {}, queued: false }, pictureBatch: 32 }
   Object.defineProperty(workspace, 'split', { get: () => workspace.layout !== 'single' })
@@ -368,13 +376,6 @@ function controller() {
   }
   library.notice = message => workspace.activePane.flash(message)
   library.closed = () => workspace.activePane.focusKeys()
-  library.aboutToRename = () => {
-    for (const doc of workspace.documents) {
-      if (doc.pointerOwner) doc.pointerOwner.finishPointerEdit(true)
-      if (doc === workspace.activePane.doc) workspace.activePane.flushSave()
-      else doc.flushSave()
-    }
-  }
   workspace.library = library
   loadFunctions(library, sources.library, vm.createContext({ library, Store, indexRead, indexWrite, trashScan,
     scanProc, mkdirProc, moveProc, trashProc, restoreProc, purgeProc,
@@ -387,6 +388,8 @@ function controller() {
   const later = []
   const pictureCheck = { running: false, asked: [], input: '', command: null, stdinEnabled: false }
   const pictureVerdicts = { text: '' }
+  // The helper filing text left behind with a board whose file has gone.
+  const keepProc = { running: false, command: null }
   // The language the workspace speaks through: English, as written, with what
   // goes in put in. A test of another language hands it a catalog.
   const boardLanguage = { catalog: {}, code: 'en',
@@ -396,15 +399,17 @@ function controller() {
     documentComponent, stateFile: { setText(text) { states.push(text) } },
     Qt: { callLater(f) { later.push(f) } }, pictureCheck, pictureVerdicts,
     // The folder check's answer starts the move of an old single board.
-    migrateProc: { running: false }, initProc: { running: false } })
+    migrateProc: { running: false }, keepProc, initProc: { running: false } })
   loadFunctions(workspace, sources.workspace, workspaceContext)
   const checked = sources.workspace.match(/id: pictureCheck\n[\s\S]*?onExited: function \(code\) \{ (.*) \}$/m)
   const pictureExited = vm.runInContext(`(function(code) {${checked[1]}})`, workspaceContext)
+  const renameMatch = sources.workspace.match(/^    onAboutToRename: \{\n([\s\S]*?)^    }$/m)
+  library.aboutToRename = vm.runInContext(`(function() {${renameMatch[1]}})`, workspaceContext)
   const createdMatch = sources.workspace.match(/id: boardExchange\n[\s\S]*?onCreated: function\(path, editFirst\) \{\n([\s\S]*?)^    }$/m)
   const exchangeCreated = vm.runInContext(`(function(path, editFirst) {${createdMatch[1]}})`, workspaceContext)
   exchange.createdNote = ''
   exchange.emitCreated = (path, editFirst) => exchangeCreated(path, editFirst)
-  return { root: first, second, doc: opened.doc, workspace, session: opened.session, library,
+  return { root: first, second, doc: opened.doc, workspace, session: opened.session, library, keep: opened.keep, keepProc,
     // The library's helper processes, for what it asks of them.
     libraryProcs: { moveProc, trashProc, restoreProc, purgeProc, indexRead, indexWrite, trashScan },
     language: boardLanguage,

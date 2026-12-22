@@ -157,6 +157,17 @@ try {
     assert.equal(run('--uninstall').status, 4, `uninstall refuses ${label} without --force`)
     assert.equal(fs.readFileSync(target, 'utf8'), mutated, `${label} kept on uninstall`)
   }
+  // An older version is replaced as it was shipped, and left alone once edited.
+  const second = shippedDesktop.replace('Entry-Version=3', 'Entry-Version=2').replace(/(Name=New board\n)[^]*$/,
+    '$1Exec=omarchy-shell shell summon thepixelgardener.omarchyform "{\\"action\\":\\"new\\"}"\n')
+  const edited = second.replace('Terminal=false', 'Terminal=true')
+  fs.writeFileSync(target, edited)
+  assert.equal(run().status, 4, 'an older version somebody edited is theirs')
+  assert.equal(run('--uninstall').status, 4)
+  assert.equal(fs.readFileSync(target, 'utf8'), edited)
+  fs.writeFileSync(target, second)
+  assert.equal(run().status, 0, 'an older version as it was shipped is upgraded')
+  assert.equal(fs.readFileSync(target, 'utf8'), shippedDesktop)
   assert.equal(run('--force').status, 0)
   assert.equal(run('--uninstall').status, 0)
   for (const [name, where] of installed)
