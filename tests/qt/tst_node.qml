@@ -763,7 +763,7 @@ TestCase {
     var step = ctl.drawing.strokeStep
     verify(step > 0)
     ctl.drawing.weigh(-200, 0)
-    wait(0)
+    wait(20)
     compare(ctl.drawing.strokeStep, step)
     ctl.drawing.weigh(100 - edge, 0)
     tryCompare(ctl.drawing, "strokeStep", 0)

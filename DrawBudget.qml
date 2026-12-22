@@ -30,8 +30,9 @@ QtObject {
     // Nothing on screen: the next board starts from full detail.
     if (budget.strokes === 0) budget.strokeStep = 0
     if (budget.letters === 0) budget.letterStep = 0
-    if (budget.strokeStep > 0 || budget.letterStep > 0) Qt.callLater(budget.settle)
+    if (budget.strokeStep > 0 || budget.letterStep > 0) budget.settling.start()
   }
+  property Timer settling: Timer { interval: 0; onTriggered: budget.settle() }
   function settle() {
     budget.strokeStep = Math.min(budget.strokeStep, Store.thinning(budget.strokes * 2, Store.STROKE_BUDGET * budget.share))
     budget.letterStep = Math.min(budget.letterStep, Store.thinning(budget.letters * 2, Store.LETTER_BUDGET * budget.share))
